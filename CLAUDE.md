@@ -64,14 +64,23 @@ Key variables:
 ```
 
 ### File Filtering Logic
-The `Get-FilesByNumericPrefix` function in `debee.ps1`:
+The `Get-FilesByNumericPrefix` function in `debee.ps1` (same rules in `debee.py` `get_files_by_numeric_prefix` and `debee.sh`, since 1.2.0):
 1. Uses `Get-ChildItem -Filter "???_*"` for initial file discovery
 2. Validates files match `^\d{3}_.*\.sql$` pattern
 3. Extracts numeric prefix and checks against range
 4. Skips files that don't match pattern with informative message
 
 ## Testing Changes
-When modifying orchestrators, test with:
-1. Valid migration files (e.g., `060_test.sql`)
-2. Invalid files (e.g., `ABC_test.sql`, `test.md`)
-3. Edge cases (e.g., `000_`, `999_`)
+The sibling project `../debee-database` is the test bed: scenario folders run against all three
+orchestrators and are checked for identical behavior (see its README).
+```bash
+cd ../debee-database
+python check.py                 # all scenarios x py/sh/ps1 (needs .debee.env with a connection)
+python check.py -i ps1 -v migration-naming
+python check.py parity          # helper SQL + --llm text identical in all three scripts (no DB)
+```
+Add or extend a scenario for every behavior change; use `"since"` for features of a new version and
+`known_issue` (per implementation) for bugs that are recorded but not fixed yet.
+
+Keep in sync across `debee.ps1`, `debee.sh`, `debee.py`: the `--llm` text and the embedded
+`DEBEE_TEST_HELPERS_SQL` must stay byte-identical.

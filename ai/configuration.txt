@@ -57,6 +57,9 @@ Safety:
                             any operation runs (bypass with
                             -y/--yes or -Yes)
 
+Tests:
+  DBTESTSDIR                Folder with the runTests tests         Default: tests
+
 LOCAL OVERRIDES PATTERN
 -----------------------
 Use .debee.env for settings that vary per developer:

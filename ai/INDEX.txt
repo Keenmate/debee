@@ -8,7 +8,7 @@ FILE OVERVIEW
 overview.txt             - What debee is, philosophy, architecture, project structure
 configuration.txt        - Environment files, all env vars, local overrides
 operations.txt           - All operations, fullService flow, migration naming, ad-hoc scripts
-testing.txt              - Test runner, flat files, suites, isolation modes, shared setup, ordering
+testing.txt              - Test runner, flat files, suites, isolation, defaults, helper library, result detection
 version-table.txt        - prepareVersionTable, output formats, extract-db-objects.py, HTML dashboard
 cross-platform.txt       - Three implementations, CLI flags for ps1/sh/py, platform compatibility
 

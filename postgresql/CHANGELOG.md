@@ -5,6 +5,34 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Test helper library**: Before every suite and flat test file, `runTests` creates an assertion library in `pg_temp` (nothing is written to the database; PostgreSQL 13+, skipped with a notice on older servers): `assert_eq` / `assert_ne` (null-safe, `anycompatible`), `assert_true` / `assert_false`, `assert_null` / `assert_not_null`, `assert_count`, `assert_raises` / `assert_not_raises`, `fail`, `pass`, `skip`, and `ctx_set` / `ctx_get` / `ctx_int` / `ctx_bigint` / `ctx_bool` / `ctx_date` / `ctx_jsonb` for passing values between `DO` blocks and files. `assert_raises` raises its FAIL outside the error handler, so a test's own `P0001` failure can no longer be swallowed by an expected-error handler. The SQL is embedded byte-identical in all three orchestrators. Opt out with `"helpers": false`.
+- **Project defaults in `tests/tests.json`**: a `defaults` object (`isolation`, `always_cleanup`, `continue_on_failure`, `search_path`, `setup`, `helpers`) applies to every suite; a suite's `test.json` overrides it. `setup` lists are appended (suite after defaults); `"inherit_setup": false` drops the inherited list. Flat files use the defaults' `search_path` and helpers.
+- **`search_path` setting**: `SET search_path = <value>` before the suite's files (validated: letters, digits, `_`, `$`, `"`, `,`, spaces).
+- **`continue_on_failure`** (default `true`): in `"transaction"` isolation the test phase runs with psql `ON_ERROR_STOP off` + `ON_ERROR_ROLLBACK on`, so every statement gets an implicit savepoint and a failing `DO` block no longer aborts the rest of the suite; in `"none"` / `"database"` the remaining files still run. Set `false` for the old stop-at-first-failure behavior.
+- **Setup phase in transaction suites**: shared setup and `000_*` files run with `ON_ERROR_STOP on`; a failure is reported as `SETUP FAILED` and the tests are not run (instead of a cascade of follow-up failures).
+- **`SKIPPED` and `ERRORS` in the test summary** (printed only when non-zero). `ERRORS` counts SQL errors that are not `FAIL` assertions.
+- **`DBTESTSDIR`**: folder with the tests (default `tests`).
+- **Unknown keys** in `test.json` / `tests.json` defaults produce a warning.
+
+### Changed
+- **Result detection is per line and whole-word**: each output line counts at most once (FAIL > ERROR > SKIP > PASS); `PASSWORD`, `BYPASS`, `FAILED` no longer count; the `psql:file:line:` prefix and error-context lines that echo SQL source (`CONTEXT:`, `QUERY:`, `LINE n:`, `SQL statement "…"`, `PL/pgSQL function …`) are ignored. Previously debee.py / debee.ps1 counted substring occurrences and debee.sh counted lines, so the three implementations reported different totals for the same tests.
+- **A flat test file with an SQL error now fails** (previously psql exited 0 and the file passed if it printed no `FAIL`).
+- **Test wrapper files** are written to the system temp directory instead of the suite folder, and run with `psql -X`.
+
+### Fixed
+- **Migration SQL errors were ignored** (all three): `updateDatabase`, `preUpdateScripts`, `postUpdateScripts`, `recreateDatabase`, `restoreDatabase` (file) and `execSql` with a file ran psql without `ON_ERROR_STOP`, so a failing statement ended with exit 0 and later statements and migrations still ran. psql now runs with `-v ON_ERROR_STOP=1`; debee stops at the failing file and exits 1.
+- **`updateDatabase` ran non-`.sql` files** (debee.py, debee.sh): any `NNN_*` file was executed, e.g. `063_README.md`. Now only `^\d{3}_.*\.sql$` (extension case-insensitive), like debee.ps1; other files are reported as skipped.
+- **Production confirmation bypassed in debee.ps1**: with no interactive input `Read-Host` returned `$null`, `.Trim()` threw a non-terminating error and the operation ran without confirmation on a `DBPRODENVIRONMENT=true` database. A null answer now aborts.
+- **debee.ps1 exited 0 when an operation failed** (e.g. `runTests` with failing tests); it now exits 1 like debee.py and debee.sh.
+- **debee.ps1 `Suites:` / `Files:` summary counts were wrong** (stray function output leaked into the results list).
+- **Sample suite `tests/test_connectivity` was silently broken**: with `"isolation": "none"` its temp table from `000_setup.sql` was gone in `001` (separate session); the SQL error went unnoticed because it printed no `FAIL`. Switched to `"transaction"`; the new error detection reports such cases.
+
+### Testing
+- New sibling test project `debee-database`: scenario folders run against all three orchestrators with a harness (`check.py`) that compares exit codes, summaries, output and database state, and checks helper SQL / `--llm` parity.
+
 ## [1.1.2] - 2026-10-27
 
 ### Fixed

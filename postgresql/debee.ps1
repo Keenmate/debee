@@ -27,7 +27,7 @@ param (
 	[switch]$Help
 )
 
-$DebeeVersion = "1.1.2"
+$DebeeVersion = "1.2.0"
 
 function Show-DebeeHelp {
 	Write-Host ""
@@ -54,7 +54,7 @@ function Show-DebeeHelp {
 	Write-Host "    execSql                      " -NoNewline -ForegroundColor Green
 	Write-Host "Run ad-hoc SQL via -Sql or -SqlFile (interactive if neither)"
 	Write-Host "    runTests                     " -NoNewline -ForegroundColor Green
-	Write-Host "Run SQL test files / suites from tests/"
+	Write-Host "Run SQL test files / suites from tests/ (DBTESTSDIR)"
 	Write-Host "    fullService                  " -NoNewline -ForegroundColor Green
 	Write-Host "recreate + restore + pre/post + update (destructive)"
 	Write-Host ""
@@ -120,8 +120,9 @@ OPERATIONS  (comma-separated; default: fullService)
                        formats from DBVERSIONTABLEFORMATS (json;md;csv;html) to DBVERSIONTABLEOUTPUTFOLDER.
   execSql              Run ad-hoc SQL: inline via --sql / -Sql, or a file via --sql-file / -SqlFile.
                        With neither, opens an interactive psql session against the target DB.
-  runTests             Run SQL test files / suites from the tests/ folder. Global ordering from
-                       tests/tests.json. Filter with --test-filter; show PASS lines with --test-verbose.
+  runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and
+                       suite defaults from tests/tests.json; pg_temp assertion helpers are preloaded.
+                       Filter with --test-filter; show PASS lines with --test-verbose.
   fullService          recreateDatabase + restoreDatabase + preUpdateScripts + updateDatabase +
                        postUpdateScripts, in sequence. Destructive - recreates and restores the DB.
 
@@ -183,6 +184,8 @@ ENVIRONMENT VARIABLES
     DBPSQLFILE            psql binary/path (default psql)
     DBPGRESTOREFILE       pg_restore binary/path (default pg_restore)
     DBPRODENVIRONMENT     true -> require typed 'yes' confirmation before running (bypass with -Yes/-y)
+  Tests:
+    DBTESTSDIR            Folder with the runTests tests (default tests)
 
 PRODUCTION CONFIRMATION
 
@@ -213,6 +216,17 @@ if ($Llm) {
 if ($Help -or -not $Operations) {
 	Show-DebeeHelp
 	exit 0
+}
+
+# Set by an operation that fails; the operation loop then exits with 1
+$script:DebeeFailed = $false
+
+function Set-Failed {
+	param([string]$Message)
+	if ($Message) {
+		Write-Host "Error: $Message" -ForegroundColor Red
+	}
+	$script:DebeeFailed = $true
 }
 
 function Write-Info {
@@ -342,7 +356,7 @@ function Get-FilesByNumericPrefix {
 	Write-Warning "Scripts to run: $rangeText"
 	# Ensure StartNumber is less than or equal to EndNumber
 	if ($StartNumber -gt $EndNumber -and $EndNumber -ne -1) {
-		Write-Error "StartNumber ($StartNumber) cannot be greater than EndNumber ($EndNumber)."
+		Set-Failed "StartNumber ($StartNumber) cannot be greater than EndNumber ($EndNumber)."
 		return
 	}
 	# All files with xxx_ pattern
@@ -377,8 +391,16 @@ function Get-FilesByNumericPrefix {
 function Recreate-Database {
 	Set-CurrentDatabase -databaseName $Env:DBCONNECTDB
 
+	if ([string]::IsNullOrEmpty($Env:DBRECREATESCRIPT) -or -not (Test-Path $Env:DBRECREATESCRIPT -PathType Leaf)) {
+		Set-Failed "Recreation script not found: $Env:DBRECREATESCRIPT"
+		return
+	}
+
 	Write-Info "Recreating database on host: "$Env:PGHOST", connected to: "$Env:PGDATABASE
-	& $Env:DBPSQLFILE -f $Env:DBRECREATESCRIPT
+	& $Env:DBPSQLFILE -v ON_ERROR_STOP=1 -f $Env:DBRECREATESCRIPT
+	if ($LASTEXITCODE -ne 0) {
+		Set-Failed "psql failed with exit code $LASTEXITCODE"
+	}
 }
 
 function Restore-Database {
@@ -417,7 +439,10 @@ function Restore-Database {
 
 			Set-CurrentDatabase -databaseName $Env:DBDESTDB
 
-			& $Env:DBPSQLFILE -f "$backupFilepath"
+			& $Env:DBPSQLFILE -v ON_ERROR_STOP=1 -f "$backupFilepath"
+			if ($LASTEXITCODE -ne 0) {
+				Set-Failed "psql failed with exit code $LASTEXITCODE"
+			}
 		}
 		"dir" {
 			Write-Info "Restoring from directory: "$backupFilepath
@@ -429,6 +454,9 @@ function Restore-Database {
 			}
 			else {
 				& $Env:DBPGRESTOREFILE -v -F d -d $Env:DBDESTDB "$backupFilepath"
+			}
+			if ($LASTEXITCODE -ne 0) {
+				Set-Failed "pg_restore failed with exit code $LASTEXITCODE"
 			}
 		}
 		"custom" {
@@ -442,10 +470,12 @@ function Restore-Database {
 			else {
 				& $Env:DBPGRESTOREFILE -v -F c -d $Env:DBDESTDB "$backupFilepath"
 			}
+			if ($LASTEXITCODE -ne 0) {
+				Set-Failed "pg_restore failed with exit code $LASTEXITCODE"
+			}
 		}
 		Default {
-			Write-Host "Unknown backup type: "$backupType
-
+			Set-Failed "Unknown backup type: $backupType"
 		}
 	}
 }
@@ -532,22 +562,24 @@ function Update-DatabaseWithFiles {
 
 	Write-Info "Number of update files: $( $Files.Count )"
 
-	$Files | Sort-Object -Property FullName |
-	Where-Object { $_.Length -gt 0 -and $_.Name.Length -gt 0 } |
-	ForEach-Object {
-		Write-Info ".. with file: $( $_.Name )"
+	foreach ($file in @($Files | Sort-Object -Property FullName | Where-Object { $_.Length -gt 0 -and $_.Name.Length -gt 0 })) {
+		Write-Info ".. with file: $( $file.Name )"
 
-		# -v ON_ERROR_STOP=1
-		& $Env:DBPSQLFILE -q -b -n --csv -f "$_"
+		& $Env:DBPSQLFILE -q -b -n --csv -v ON_ERROR_STOP=1 -f "$($file.FullName)"
+		if ($LASTEXITCODE -ne 0) {
+			Set-Failed "psql failed with exit code $LASTEXITCODE in $($file.Name)"
+			return
+		}
 	}
 
-	$Filepaths |
-	Where-Object { $_.Length -gt 0 } |
-	ForEach-Object {
-		Write-Info ".. with file: $( $_ )"
+	foreach ($path in @($Filepaths | Where-Object { $_.Length -gt 0 })) {
+		Write-Info ".. with file: $( $path )"
 
-		# -v ON_ERROR_STOP=1
-		& $Env:DBPSQLFILE -q -b -n --csv -f "$_"
+		& $Env:DBPSQLFILE -q -b -n --csv -v ON_ERROR_STOP=1 -f "$path"
+		if ($LASTEXITCODE -ne 0) {
+			Set-Failed "psql failed with exit code $LASTEXITCODE in $path"
+			return
+		}
 	}
 }
 
@@ -576,7 +608,7 @@ function Prepare-VersionTable {
 	$validFormats = @("json", "md", "markdown", "csv", "html")
 	$invalidFormats = $formats | Where-Object { $_ -notin $validFormats }
 	if ($invalidFormats) {
-		Write-Error "Invalid formats: $($invalidFormats -join ', '). Valid formats: json, md, csv, html"
+		Set-Failed "Invalid formats: $($invalidFormats -join ', '). Valid formats: json, md, csv, html"
 		return
 	}
 
@@ -590,7 +622,7 @@ function Prepare-VersionTable {
 
 	# Check if extract-db-objects.py exists
 	if (-not (Test-Path "extract-db-objects.py")) {
-		Write-Error "extract-db-objects.py not found in current directory"
+		Set-Failed "extract-db-objects.py not found in current directory"
 		return
 	}
 
@@ -601,7 +633,7 @@ function Prepare-VersionTable {
 			Write-Info "Created output folder: $outputFolder"
 		}
 		catch {
-			Write-Error "Failed to create output folder: $_"
+			Set-Failed "Failed to create output folder: $_"
 			return
 		}
 	}
@@ -622,7 +654,7 @@ function Prepare-VersionTable {
 
 			$result = & $pythonCmd "extract-db-objects.py" --format $fmt --output $outputFile 2>&1
 			if ($LASTEXITCODE -ne 0) {
-				Write-Error "Failed to generate $fmt`: $result"
+				Set-Failed "Failed to generate $fmt`: $result"
 				return
 			}
 
@@ -631,7 +663,7 @@ function Prepare-VersionTable {
 				$generatedFiles += $outputFile
 			}
 			else {
-				Write-Error "$outputFile was not created"
+				Set-Failed "$outputFile was not created"
 				return
 			}
 		}
@@ -645,7 +677,7 @@ function Prepare-VersionTable {
 		}
 	}
 	catch {
-		Write-Error "Failed to prepare version table: $_"
+		Set-Failed "Failed to prepare version table: $_"
 		return
 	}
 }
@@ -660,11 +692,17 @@ function Exec-Sql {
 
 	if (-not [string]::IsNullOrEmpty($File)) {
 		Write-Info "Executing SQL file: $File"
-		& $Env:DBPSQLFILE -f "$File"
+		& $Env:DBPSQLFILE -v ON_ERROR_STOP=1 -f "$File"
+		if ($LASTEXITCODE -ne 0) {
+			Set-Failed "psql failed with exit code $LASTEXITCODE"
+		}
 	}
 	elseif (-not [string]::IsNullOrEmpty($Command)) {
 		Write-Info "Executing SQL command"
 		& $Env:DBPSQLFILE -c "$Command"
+		if ($LASTEXITCODE -ne 0) {
+			Set-Failed "psql failed with exit code $LASTEXITCODE"
+		}
 	}
 	else {
 		Write-Info "Opening interactive psql session against $Env:DBDESTDB ..."
@@ -672,52 +710,307 @@ function Exec-Sql {
 	}
 }
 
+# Keys accepted in tests.json "defaults" and in a suite test.json
+$script:TestDefaultKeys = @("isolation", "always_cleanup", "continue_on_failure", "search_path", "setup", "helpers")
+$script:TestManifestKeys = $script:TestDefaultKeys + @("name", "description", "inherit_setup")
+
+# Test helper library, created in pg_temp before every test file / suite (PostgreSQL 13+).
+# Keep byte-identical with DEBEE_TEST_HELPERS_SQL in debee.py and debee.sh.
+$script:DebeeTestHelpersSql = @'
+-- debee test helpers (pg_temp, PostgreSQL 13+)
+create function pg_temp.fail(_msg text) returns void language plpgsql as $debee$
+begin
+	raise exception '  FAIL: %', _msg;
+end $debee$;
+
+create function pg_temp.pass(_msg text) returns void language plpgsql as $debee$
+begin
+	raise notice '  PASS: %', _msg;
+end $debee$;
+
+create function pg_temp.skip(_msg text) returns void language plpgsql as $debee$
+begin
+	raise notice '  SKIP: %', _msg;
+end $debee$;
+
+create function pg_temp.assert_eq(_actual anycompatible, _expected anycompatible, _msg text) returns void language plpgsql as $debee$
+begin
+	if _actual is distinct from _expected then
+		raise exception '  FAIL: % (expected %, got %)', _msg, coalesce(_expected::text, 'NULL'), coalesce(_actual::text, 'NULL');
+	end if;
+end $debee$;
+
+create function pg_temp.assert_ne(_actual anycompatible, _unexpected anycompatible, _msg text) returns void language plpgsql as $debee$
+begin
+	if _actual is not distinct from _unexpected then
+		raise exception '  FAIL: % (got %)', _msg, coalesce(_actual::text, 'NULL');
+	end if;
+end $debee$;
+
+create function pg_temp.assert_true(_condition boolean, _msg text) returns void language plpgsql as $debee$
+begin
+	if _condition is not true then
+		raise exception '  FAIL: % (got %)', _msg, coalesce(_condition::text, 'NULL');
+	end if;
+end $debee$;
+
+create function pg_temp.assert_false(_condition boolean, _msg text) returns void language plpgsql as $debee$
+begin
+	if _condition is not false then
+		raise exception '  FAIL: % (got %)', _msg, coalesce(_condition::text, 'NULL');
+	end if;
+end $debee$;
+
+create function pg_temp.assert_null(_value anycompatible, _msg text) returns void language plpgsql as $debee$
+begin
+	if _value is not null then
+		raise exception '  FAIL: % (expected NULL, got %)', _msg, _value::text;
+	end if;
+end $debee$;
+
+create function pg_temp.assert_not_null(_value anycompatible, _msg text) returns void language plpgsql as $debee$
+begin
+	if _value is null then
+		raise exception '  FAIL: % (got NULL)', _msg;
+	end if;
+end $debee$;
+
+create function pg_temp.assert_count(_sql text, _expected bigint, _msg text) returns void language plpgsql as $debee$
+declare
+	__count bigint;
+begin
+	execute format('select count(*) from (%s) __debee_count', _sql) into __count;
+	if __count is distinct from _expected then
+		raise exception '  FAIL: % (expected % rows, got %)', _msg, _expected, __count;
+	end if;
+end $debee$;
+
+-- _sqlstate null = any error. The FAIL is raised outside the inner block, so the expected-error
+-- handler can never swallow it.
+create function pg_temp.assert_raises(_sql text, _sqlstate text, _msg text) returns void language plpgsql as $debee$
+declare
+	__state   text;
+	__message text;
+begin
+	begin
+		execute _sql;
+	exception
+		when others then
+			get stacked diagnostics __state = returned_sqlstate, __message = message_text;
+	end;
+	if __state is null then
+		raise exception '  FAIL: % (expected sqlstate %, nothing raised)', _msg, coalesce(_sqlstate, 'any');
+	elsif _sqlstate is not null and __state <> _sqlstate then
+		raise exception '  FAIL: % (expected sqlstate %, got %: %)', _msg, _sqlstate, __state, __message;
+	end if;
+end $debee$;
+
+create function pg_temp.assert_not_raises(_sql text, _msg text) returns void language plpgsql as $debee$
+declare
+	__state   text;
+	__message text;
+begin
+	begin
+		execute _sql;
+	exception
+		when others then
+			get stacked diagnostics __state = returned_sqlstate, __message = message_text;
+	end;
+	if __state is not null then
+		raise exception '  FAIL: % (raised %: %)', _msg, __state, __message;
+	end if;
+end $debee$;
+
+-- Context between DO blocks: session settings debee_ctx.<key>, rolled back with the transaction
+create function pg_temp.ctx_set(_key text, _value anycompatible) returns void language plpgsql as $debee$
+begin
+	perform set_config('debee_ctx.' || _key, _value::text, false);
+end $debee$;
+
+create function pg_temp.ctx_get(_key text) returns text language plpgsql as $debee$
+declare
+	__value text := current_setting('debee_ctx.' || _key, true);
+begin
+	if __value is null then
+		raise exception '  FAIL: context key "%" is not set', _key;
+	end if;
+	return __value;
+end $debee$;
+
+create function pg_temp.ctx_int(_key text) returns int language sql as $debee$ select nullif(pg_temp.ctx_get(_key), '')::int $debee$;
+create function pg_temp.ctx_bigint(_key text) returns bigint language sql as $debee$ select nullif(pg_temp.ctx_get(_key), '')::bigint $debee$;
+create function pg_temp.ctx_bool(_key text) returns boolean language sql as $debee$ select nullif(pg_temp.ctx_get(_key), '')::boolean $debee$;
+create function pg_temp.ctx_date(_key text) returns date language sql as $debee$ select nullif(pg_temp.ctx_get(_key), '')::date $debee$;
+create function pg_temp.ctx_jsonb(_key text) returns jsonb language sql as $debee$ select nullif(pg_temp.ctx_get(_key), '')::jsonb $debee$;
+'@
+
+function Get-TestsDir {
+	if ($Env:DBTESTSDIR) { return $Env:DBTESTSDIR }
+	return "tests"
+}
+
+function ConvertTo-PosixPath {
+	param([string]$Path)
+	return ($Path -replace '\\', '/')
+}
+
+# runTests result detection: one result per line, whole words only (PASSWORD is not a PASS).
+# The psql:file:line: prefix is ignored, as are lines that echo SQL source on errors
+# (CONTEXT / QUERY / LINE n / SQL statement "..." / PL/pgSQL function ...).
+function Get-TestLineKind {
+	param([string]$Line)
+	$text = $Line -creplace '^psql:.*?:\d+: ', ''
+	if ($text -cmatch '^\s*(CONTEXT:|QUERY:|STATEMENT:|HINT:|LINE \d+:|SQL statement "|SQL function "|PL/pgSQL function |\^)') {
+		return $null
+	}
+	if ($text -cmatch '(^|[^A-Za-z])FAIL([^A-Za-z]|$)') { return "FAIL" }
+	if ($text.Contains("ERROR:")) { return "ERROR" }
+	if ($text -cmatch '(^|[^A-Za-z])SKIP([^A-Za-z]|$)') { return "SKIP" }
+	if ($text -cmatch '(^|[^A-Za-z])PASS([^A-Za-z]|$)') { return "PASS" }
+	return $null
+}
+
+function New-TestResult {
+	param([string]$Name = "", [bool]$IsSuite = $false)
+	return [pscustomobject]@{
+		Name        = $Name
+		Passed      = $true
+		PassCount   = 0
+		FailCount   = 0
+		SkipCount   = 0
+		ErrorCount  = 0
+		Error       = $false
+		SetupFailed = $false
+		IsSuite     = $IsSuite
+	}
+}
+
+function New-TestManifest {
+	return @{
+		Name              = ""
+		Description       = ""
+		AlwaysCleanup     = $true
+		Isolation         = "none"
+		Setup             = @()
+		ContinueOnFailure = $true
+		SearchPath        = ""
+		Helpers           = $true
+	}
+}
+
+# Apply runner settings from tests.json "defaults" or a suite test.json onto a manifest
+function Set-TestSettings {
+	param (
+		[hashtable]$Manifest,
+		[object]$Data,
+		[string]$Source,
+		[string[]]$OnlyKeys
+	)
+
+	$names = @($Data.PSObject.Properties | ForEach-Object { $_.Name })
+	if ($OnlyKeys) {
+		$names = @($names | Where-Object { $OnlyKeys -contains $_ })
+	}
+
+	if ($names -contains "always_cleanup") { $Manifest.AlwaysCleanup = [bool]$Data.always_cleanup }
+	if ($names -contains "continue_on_failure") { $Manifest.ContinueOnFailure = [bool]$Data.continue_on_failure }
+	if ($names -contains "helpers") { $Manifest.Helpers = [bool]$Data.helpers }
+	if ($names -contains "isolation") {
+		if (@("none", "transaction", "database") -ccontains $Data.isolation) {
+			$Manifest.Isolation = $Data.isolation
+		}
+		else {
+			Write-Warning "Unknown isolation mode '$($Data.isolation)' in $Source, using '$($Manifest.Isolation)'"
+		}
+	}
+	if ($names -contains "search_path") {
+		$value = "$($Data.search_path)".Trim()
+		if ($value -and $value -cnotmatch '^[A-Za-z0-9_$", ]+$') {
+			Write-Warning "Invalid search_path in $Source, ignoring: $value"
+		}
+		else {
+			$Manifest.SearchPath = $value
+		}
+	}
+	if ($names -contains "setup") {
+		if ($Data.setup -is [System.Array]) {
+			$Manifest.Setup = @($Manifest.Setup) + @($Data.setup | ForEach-Object { "$_" })
+		}
+		else {
+			Write-Warning "'setup' in $Source must be a list, ignoring"
+		}
+	}
+
+	$unknown = @($names | Where-Object { $script:TestManifestKeys -notcontains $_ } | Sort-Object)
+	if ($unknown.Count -gt 0) {
+		Write-Warning "Unknown key(s) in ${Source}: $($unknown -join ', ')"
+	}
+}
+
+# tests.json: ordering and defaults
+function Read-TestsConfig {
+	param([string]$TestsDir)
+
+	$config = @{ Order = @(); Defaults = $null }
+	$testsJsonPath = Join-Path $TestsDir "tests.json"
+	if (-not (Test-Path $testsJsonPath -PathType Leaf)) {
+		return $config
+	}
+	try {
+		$data = Get-Content $testsJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+	}
+	catch {
+		Write-Warning "Failed to read ${testsJsonPath}: $_"
+		return $config
+	}
+	if ($null -ne $data.order) { $config.Order = @($data.order) }
+	if ($null -ne $data.defaults) {
+		if ($data.defaults -is [System.Management.Automation.PSCustomObject]) {
+			$config.Defaults = $data.defaults
+		}
+		else {
+			Write-Warning "'defaults' in $testsJsonPath must be an object, ignoring"
+		}
+	}
+	return $config
+}
+
+# Manifest with the tests.json defaults applied (used as-is for flat test files)
+function Get-DefaultTestManifest {
+	param([object]$Defaults)
+	$manifest = New-TestManifest
+	if ($null -ne $Defaults) {
+		Set-TestSettings -Manifest $manifest -Data $Defaults -Source "tests.json defaults" -OnlyKeys $script:TestDefaultKeys
+	}
+	return $manifest
+}
+
+# Suite manifest: built-in defaults -> tests.json defaults -> suite test.json
 function Read-TestManifest {
 	param (
 		[Parameter(Mandatory)]
-		[string]$SuiteDir
+		[string]$SuiteDir,
+		[object]$Defaults
 	)
 
-	$folderName = Split-Path $SuiteDir -Leaf
-	# Default name: humanize folder name (strip test_ prefix, title case)
-	$displayName = $folderName
+	$manifest = Get-DefaultTestManifest -Defaults $Defaults
+	$displayName = Split-Path $SuiteDir -Leaf
 	if ($displayName.StartsWith("test_")) {
 		$displayName = $displayName.Substring(5)
 	}
-	$displayName = (Get-Culture).TextInfo.ToTitleCase($displayName.Replace("_", " "))
-
-	$manifest = @{
-		Name = $displayName
-		Description = ""
-		AlwaysCleanup = $true
-		Isolation = "none"
-		Setup = @()
-	}
+	$manifest.Name = (Get-Culture).TextInfo.ToTitleCase($displayName.Replace("_", " "))
 
 	$manifestFile = Join-Path $SuiteDir "test.json"
-	if (Test-Path $manifestFile) {
+	if (Test-Path $manifestFile -PathType Leaf) {
 		try {
-			$data = Get-Content $manifestFile -Raw | ConvertFrom-Json
-			if ($data.name) { $manifest.Name = $data.name }
-			if ($data.description) { $manifest.Description = $data.description }
-			if ($null -ne $data.always_cleanup) { $manifest.AlwaysCleanup = [bool]$data.always_cleanup }
-			if ($data.isolation) {
-				$validIsolations = @("none", "transaction", "database")
-				if ($data.isolation -in $validIsolations) {
-					$manifest.Isolation = $data.isolation
-				}
-				else {
-					Write-Warning "Unknown isolation mode '$($data.isolation)', using 'none'"
-				}
+			$data = Get-Content $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
+			$names = @($data.PSObject.Properties | ForEach-Object { $_.Name })
+			if ($names -contains "name") { $manifest.Name = $data.name }
+			if ($names -contains "description") { $manifest.Description = $data.description }
+			if ($names -contains "inherit_setup" -and $data.inherit_setup -is [bool] -and -not $data.inherit_setup) {
+				$manifest.Setup = @()
 			}
-			if ($null -ne $data.setup) {
-				if ($data.setup -is [array]) {
-					$manifest.Setup = @($data.setup)
-				}
-				else {
-					Write-Warning "'setup' in test.json must be a list, ignoring"
-				}
-			}
+			Set-TestSettings -Manifest $manifest -Data $data -Source (ConvertTo-PosixPath $manifestFile)
 		}
 		catch {
 			Write-Warning "Failed to read ${manifestFile}: $_"
@@ -727,516 +1020,519 @@ function Read-TestManifest {
 	return $manifest
 }
 
-function Invoke-TestSqlFile {
-	param (
-		[Parameter(Mandatory)]
-		[string]$FilePath,
-		[switch]$ShowDetail
-	)
-
-	$result = @{
-		Name = Split-Path $FilePath -Leaf
-		Passed = $true
-		PassCount = 0
-		FailCount = 0
-		Error = $false
+# psql lines loading the helper library and setting search_path
+function Get-TestPreamble {
+	param([hashtable]$Manifest)
+	$lines = @("\set QUIET on")
+	if ($Manifest.Helpers) {
+		$lines += "SELECT current_setting('server_version_num')::int >= 130000 AS debee_helpers_supported \gset"
+		$lines += "\if :debee_helpers_supported"
+		$lines += $script:DebeeTestHelpersSql.Trim("`n")
+		$lines += "\else"
+		$lines += "\echo 'debee: test helpers need PostgreSQL 13+, not loaded'"
+		$lines += "\endif"
 	}
-
-	$output = & $Env:DBPSQLFILE -f "$FilePath" 2>&1 | Out-String
-	$exitCode = $LASTEXITCODE
-
-	# psql nonzero exit code = automatic FAIL
-	if ($exitCode -ne 0) {
-		$result.Error = $true
-		$result.Passed = $false
+	if ($Manifest.SearchPath) {
+		$lines += "SET search_path = $($Manifest.SearchPath);"
 	}
-
-	# Count PASS/FAIL occurrences
-	$result.PassCount = ([regex]::Matches($output, "PASS")).Count
-	$result.FailCount = ([regex]::Matches($output, "FAIL")).Count
-
-	if ($result.FailCount -gt 0 -or $result.Error) {
-		$result.Passed = $false
-	}
-
-	# Colorize and print output
-	$lines = $output -split "`n"
-	if ($ShowDetail) {
-		foreach ($line in $lines) {
-			if ($line -match "PASS") {
-				Write-Host "  $line" -ForegroundColor Green
-			}
-			elseif ($line -match "FAIL") {
-				Write-Host "  $line" -ForegroundColor Red
-			}
-			else {
-				Write-Host "  $line"
-			}
-		}
-	}
-	elseif (-not $result.Passed) {
-		# Silent mode: only print FAIL lines and error context
-		foreach ($line in $lines) {
-			if ($line -match "FAIL") {
-				Write-Host "  $line" -ForegroundColor Red
-			}
-			elseif ($line -match "ERROR|error") {
-				Write-Host "  $line" -ForegroundColor Red
-			}
-		}
-	}
-
-	return $result
+	$lines += "\set QUIET off"
+	return , $lines
 }
 
-function Invoke-SuiteTransaction {
-	param (
-		[Parameter(Mandatory)]
-		[string]$SuiteDir,
-		[Parameter(Mandatory)]
-		[hashtable]$Manifest,
-		[Parameter(Mandatory)]
-		[array]$MainFiles,
-		[array]$CleanupFiles = @(),
-		[switch]$ShowDetail
-	)
+function Get-PsqlInclude {
+	param([string]$Path)
+	return "\i '" + ((ConvertTo-PosixPath $Path) -replace "'", "\'") + "'"
+}
 
-	$suiteResult = @{
-		Name = $Manifest.Name
-		Passed = $true
-		PassCount = 0
-		FailCount = 0
-		Error = $false
-		IsSuite = $true
+# Write lines to a temp file and run it with psql (stdout + stderr merged by the OS, so lines keep
+# their order). Returns @{ ExitCode; Output }; ExitCode $null = psql not found.
+function Invoke-TestWrapper {
+	param([string[]]$Lines)
+
+	$psqlCmd = if ($Env:DBPSQLFILE) { $Env:DBPSQLFILE } else { "psql" }
+	$psqlPath = Get-Command $psqlCmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+	if (-not $psqlPath) {
+		Write-Host "Error: psql command not found: $psqlCmd" -ForegroundColor Red
+		return @{ ExitCode = $null; Output = "" }
 	}
 
-	$testsDir = "tests"
+	$tmpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("debee-test-" + [guid]::NewGuid().ToString("N") + ".sql")
+	try {
+		[System.IO.File]::WriteAllText($tmpFile, ($Lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
 
-	# Build wrapper SQL
-	$wrapperLines = @("\set ON_ERROR_STOP on", "BEGIN;")
-
-	# Add shared setup files
-	foreach ($setupPath in $Manifest.Setup) {
-		$resolved = Join-Path $testsDir $setupPath
-		if (Test-Path $resolved) {
-			$posixPath = $resolved -replace '\\', '/'
-			$wrapperLines += "\echo '>>>DEBEE_FILE: $setupPath<<<'"
-			$wrapperLines += "\i '$posixPath'"
+		$psi = New-Object System.Diagnostics.ProcessStartInfo
+		$isWin = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+		if ($isWin) {
+			$psi.FileName = $Env:ComSpec
+			$psi.Arguments = '/d /s /c ""' + $psqlPath.Source + '" -X -f "' + $tmpFile + '" 2>&1"'
 		}
 		else {
-			Write-Warning "Shared setup file not found: $setupPath"
+			$psi.FileName = "sh"
+			$psi.Arguments = "-c '""`$0"" -X -f ""`$1"" 2>&1' '" + $psqlPath.Source + "' '" + $tmpFile + "'"
 		}
-	}
-
-	# Add main files
-	foreach ($f in $MainFiles) {
-		$posixPath = $f.FullName -replace '\\', '/'
-		$wrapperLines += "\echo '>>>DEBEE_FILE: $($f.Name)<<<'"
-		$wrapperLines += "\i '$posixPath'"
-	}
-
-	$wrapperLines += "ROLLBACK;"
-
-	# Write temp file
-	$tmpFile = [System.IO.Path]::Combine($SuiteDir, "_debee_txn_wrapper_$([System.IO.Path]::GetRandomFileName()).sql")
-	try {
-		$wrapperLines -join "`n" | Set-Content -Path $tmpFile -Encoding UTF8
-
-		# Run via psql
-		$output = & $Env:DBPSQLFILE -f "$tmpFile" 2>&1 | Out-String
-		$exitCode = $LASTEXITCODE
-
-		if ($exitCode -ne 0) {
-			$suiteResult.Error = $true
-		}
-
-		# Parse output by >>>DEBEE_FILE: ...<<< markers
-		$currentFile = "(preamble)"
-		$fileOutputs = [ordered]@{}
-		$lines = $output -split "`n"
-
-		foreach ($line in $lines) {
-			if ($line -match '>>>DEBEE_FILE: (.+)<<<') {
-				$currentFile = $matches[1]
-				if (-not $fileOutputs.Contains($currentFile)) {
-					$fileOutputs[$currentFile] = @()
-				}
-			}
-			else {
-				if (-not $fileOutputs.Contains($currentFile)) {
-					$fileOutputs[$currentFile] = @()
-				}
-				$fileOutputs[$currentFile] += $line
-			}
-		}
-
-		# Print and count per section
-		foreach ($sectionName in $fileOutputs.Keys) {
-			$sectionText = $fileOutputs[$sectionName] -join "`n"
-			$sectionPassCount = ([regex]::Matches($sectionText, "PASS")).Count
-			$sectionFailCount = ([regex]::Matches($sectionText, "FAIL")).Count
-			$suiteResult.PassCount += $sectionPassCount
-			$suiteResult.FailCount += $sectionFailCount
-
-			$sectionErrorCount = ([regex]::Matches($sectionText, "ERROR")).Count
-			$sectionHasFailures = $sectionFailCount -gt 0 -or $sectionErrorCount -gt 0
-
-			if ($ShowDetail) {
-				if ($sectionName -ne "(preamble)") {
-					Write-Host "`n  -- $sectionName --"
-				}
-				foreach ($line in $fileOutputs[$sectionName]) {
-					if ($line -match "PASS") {
-						Write-Host "  $line" -ForegroundColor Green
-					}
-					elseif ($line -match "FAIL") {
-						Write-Host "  $line" -ForegroundColor Red
-					}
-					else {
-						Write-Host "  $line"
-					}
-				}
-			}
-			elseif ($sectionHasFailures) {
-				if ($sectionName -ne "(preamble)") {
-					Write-Host "`n  -- $sectionName --"
-				}
-				foreach ($line in $fileOutputs[$sectionName]) {
-					if ($line -match "FAIL") {
-						Write-Host "  $line" -ForegroundColor Red
-					}
-					elseif ($line -match "ERROR|error") {
-						Write-Host "  $line" -ForegroundColor Red
-					}
-				}
-			}
-		}
+		$psi.UseShellExecute = $false
+		$psi.RedirectStandardOutput = $true
+		$psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+		$process = [System.Diagnostics.Process]::Start($psi)
+		$output = $process.StandardOutput.ReadToEnd()
+		$process.WaitForExit()
+		return @{ ExitCode = $process.ExitCode; Output = $output }
 	}
 	finally {
 		if (Test-Path $tmpFile) {
 			Remove-Item $tmpFile -Force
 		}
 	}
-
-	# Run cleanup files individually after rollback
-	if ($CleanupFiles.Count -gt 0 -and ($Manifest.AlwaysCleanup -or -not $suiteResult.Error)) {
-		foreach ($f in $CleanupFiles) {
-			if ($ShowDetail) {
-				Write-Host "`n  -- $($f.Name) (cleanup) --"
-			}
-			$cleanupResult = Invoke-TestSqlFile -FilePath $f.FullName -ShowDetail:$ShowDetail
-			if (-not $cleanupResult.Passed -and -not $ShowDetail) {
-				Write-Host "`n  -- $($f.Name) (cleanup) --"
-			}
-			if (-not $cleanupResult.Passed) {
-				Write-Warning "Cleanup file $($f.Name) had issues (non-fatal)"
-			}
-		}
-	}
-
-	$suiteResult.Passed = ($suiteResult.FailCount -eq 0) -and (-not $suiteResult.Error)
-	return $suiteResult
 }
 
-function Invoke-FlatTest {
+function Split-TestOutput {
+	param([string]$Output)
+	$lines = @($Output -split "\r?\n")
+	if ($lines.Count -gt 0 -and $lines[-1] -eq "") {
+		$lines = @($lines | Select-Object -First ($lines.Count - 1))
+	}
+	return , $lines
+}
+
+function Add-TestLineCounts {
+	param([string[]]$Lines, [object]$Result)
+	foreach ($line in $Lines) {
+		switch (Get-TestLineKind $line) {
+			"PASS" { $Result.PassCount++ }
+			"FAIL" { $Result.FailCount++ }
+			"SKIP" { $Result.SkipCount++ }
+			"ERROR" { $Result.ErrorCount++ }
+		}
+	}
+}
+
+# Verbose: every line, coloured. Otherwise only FAIL / ERROR lines.
+function Write-TestLines {
+	param([string[]]$Lines, [switch]$ShowDetail)
+	foreach ($line in $Lines) {
+		$kind = Get-TestLineKind $line
+		if ($kind -eq "FAIL" -or $kind -eq "ERROR") {
+			Write-Host "  $line" -ForegroundColor Red
+		}
+		elseif (-not $ShowDetail) {
+			continue
+		}
+		elseif ($kind -eq "PASS") {
+			Write-Host "  $line" -ForegroundColor Green
+		}
+		elseif ($kind -eq "SKIP") {
+			Write-Host "  $line" -ForegroundColor Yellow
+		}
+		else {
+			Write-Host "  $line"
+		}
+	}
+}
+
+# Run one SQL test file in its own psql session (helpers + search_path first)
+function Invoke-TestSqlFile {
 	param (
 		[Parameter(Mandatory)]
-		[System.IO.FileInfo]$TestFile,
+		[string]$FilePath,
+		[hashtable]$Manifest,
 		[switch]$ShowDetail
 	)
 
-	if ($ShowDetail) {
-		Write-Host "`n--- $($TestFile.Name) ---"
+	$result = New-TestResult -Name (Split-Path $FilePath -Leaf)
+	$run = Invoke-TestWrapper -Lines ((Get-TestPreamble -Manifest $Manifest) + @(Get-PsqlInclude $FilePath))
+	if ($null -eq $run.ExitCode) {
+		$result.Passed = $false
+		$result.Error = $true
+		return $result
 	}
-	$result = Invoke-TestSqlFile -FilePath $TestFile.FullName -ShowDetail:$ShowDetail
-	if (-not $ShowDetail -and -not $result.Passed) {
-		Write-Host "`n--- $($TestFile.Name) --- " -NoNewline
-		Write-Host "FAILED" -ForegroundColor Red
+
+	$lines = Split-TestOutput $run.Output
+	Add-TestLineCounts -Lines $lines -Result $result
+	$result.Error = $run.ExitCode -ne 0
+	$result.Passed = $result.FailCount -eq 0 -and $result.ErrorCount -eq 0 -and -not $result.Error
+	if ($ShowDetail -or -not $result.Passed) {
+		Write-TestLines -Lines $lines -ShowDetail:$ShowDetail
 	}
-	$result.IsSuite = $false
 	return $result
 }
 
+# Transaction isolation: shared setup + 000_* + test files in one BEGIN ... ROLLBACK.
+# The setup phase stops at the first error; with continue_on_failure the test phase runs every
+# statement in its own savepoint (ON_ERROR_ROLLBACK), so one failure does not hide the rest.
+function Invoke-SuiteTransaction {
+	param (
+		[Parameter(Mandatory)]
+		[hashtable]$Manifest,
+		[string[]]$SetupFiles = @(),
+		[string[]]$MainFiles = @(),
+		[switch]$ShowDetail
+	)
+
+	$result = New-TestResult -Name $Manifest.Name -IsSuite $true
+
+	$lines = @("\set ON_ERROR_STOP on", "BEGIN;") + (Get-TestPreamble -Manifest $Manifest)
+	foreach ($f in $SetupFiles) {
+		$lines += "\echo '>>>DEBEE_FILE: $(Split-Path $f -Leaf)<<<'"
+		$lines += Get-PsqlInclude $f
+	}
+	$lines += "\echo '>>>DEBEE_PHASE: tests<<<'"
+	if ($Manifest.ContinueOnFailure) {
+		$lines += "\set ON_ERROR_STOP off"
+		$lines += "\set ON_ERROR_ROLLBACK on"
+	}
+	foreach ($f in $MainFiles) {
+		$lines += "\echo '>>>DEBEE_FILE: $(Split-Path $f -Leaf)<<<'"
+		$lines += Get-PsqlInclude $f
+	}
+	$lines += "ROLLBACK;"
+
+	$run = Invoke-TestWrapper -Lines $lines
+	if ($null -eq $run.ExitCode) {
+		$result.Passed = $false
+		$result.Error = $true
+		return $result
+	}
+
+	# Split the output into sections by file marker
+	$current = "(preamble)"
+	$sections = [ordered]@{ $current = (New-Object System.Collections.Generic.List[string]) }
+	$testsStarted = $false
+	foreach ($line in (Split-TestOutput $run.Output)) {
+		if ($line -ceq ">>>DEBEE_PHASE: tests<<<") {
+			$testsStarted = $true
+			continue
+		}
+		if ($line -cmatch '^>>>DEBEE_FILE: (.+)<<<$') {
+			$current = $matches[1]
+			if (-not $sections.Contains($current)) {
+				$sections[$current] = New-Object System.Collections.Generic.List[string]
+			}
+		}
+		else {
+			$sections[$current].Add($line)
+		}
+	}
+
+	$result.Error = $run.ExitCode -ne 0
+	$result.SetupFailed = $result.Error -and -not $testsStarted
+	foreach ($sectionName in @($sections.Keys)) {
+		$sectionLines = [string[]]$sections[$sectionName].ToArray()
+		$section = New-TestResult
+		Add-TestLineCounts -Lines $sectionLines -Result $section
+		$result.PassCount += $section.PassCount
+		$result.FailCount += $section.FailCount
+		$result.SkipCount += $section.SkipCount
+		$result.ErrorCount += $section.ErrorCount
+		if ($ShowDetail -or $section.FailCount -gt 0 -or $section.ErrorCount -gt 0) {
+			if ($sectionName -ne "(preamble)" -and ($ShowDetail -or $sectionLines.Count -gt 0)) {
+				Write-Host ""
+				Write-Info "  -- $sectionName --"
+			}
+			Write-TestLines -Lines $sectionLines -ShowDetail:$ShowDetail
+		}
+	}
+
+	if ($result.SetupFailed) {
+		Write-Host ""
+		Write-Host "  SETUP FAILED - tests not run" -ForegroundColor Red
+	}
+	$result.Passed = $result.FailCount -eq 0 -and $result.ErrorCount -eq 0 -and -not $result.Error
+	return $result
+}
+
+# Run files one by one (isolation none / database). Returns $true if one failed.
+function Invoke-SuiteFiles {
+	param (
+		[string[]]$Files = @(),
+		[hashtable]$Manifest,
+		[object]$Result,
+		[switch]$ShowDetail,
+		[switch]$NoCount,
+		[switch]$StopOnFailure
+	)
+
+	$failed = $false
+	foreach ($f in $Files) {
+		$name = Split-Path $f -Leaf
+		if ($ShowDetail) {
+			Write-Host ""
+			Write-Info "  -- $name --"
+		}
+		$fileResult = Invoke-TestSqlFile -FilePath $f -Manifest $Manifest -ShowDetail:$ShowDetail
+		if (-not $NoCount) {
+			$Result.PassCount += $fileResult.PassCount
+			$Result.FailCount += $fileResult.FailCount
+			$Result.SkipCount += $fileResult.SkipCount
+			$Result.ErrorCount += $fileResult.ErrorCount
+		}
+		if (-not $fileResult.Passed) {
+			if (-not $ShowDetail) {
+				Write-Host ""
+				Write-Info "  -- $name --"
+			}
+			$failed = $true
+			if ($StopOnFailure) {
+				break
+			}
+		}
+	}
+	return $failed
+}
+
+function Invoke-CleanupFiles {
+	param ([string[]]$Files = @(), [hashtable]$Manifest, [switch]$ShowDetail)
+	foreach ($f in $Files) {
+		$name = Split-Path $f -Leaf
+		if ($ShowDetail) {
+			Write-Host ""
+			Write-Info "  -- $name (cleanup) --"
+		}
+		$cleanupResult = Invoke-TestSqlFile -FilePath $f -Manifest $Manifest -ShowDetail:$ShowDetail
+		if (-not $cleanupResult.Passed) {
+			if (-not $ShowDetail) {
+				Write-Host ""
+				Write-Info "  -- $name (cleanup) --"
+			}
+			Write-Warning "Cleanup file $name had issues (non-fatal)"
+		}
+	}
+}
+
+# Run a folder-based test suite
 function Invoke-SuiteTest {
 	param (
 		[Parameter(Mandatory)]
 		[string]$SuiteDir,
+		[object]$Defaults,
 		[switch]$ShowDetail
 	)
 
-	$manifest = Read-TestManifest -SuiteDir $SuiteDir
+	$manifest = Read-TestManifest -SuiteDir $SuiteDir -Defaults $Defaults
+	$testsDir = Get-TestsDir
 
-	$suiteResult = @{
-		Name = $manifest.Name
-		Passed = $true
-		PassCount = 0
-		FailCount = 0
-		Error = $false
-		IsSuite = $true
-	}
-
-	$suiteHeaderPrinted = $false
 	if ($ShowDetail) {
-		Write-Host "`n=== Suite: $($manifest.Name) ==="
+		Write-Host ""
+		Write-Info "=== Suite: $($manifest.Name) ==="
 		if ($manifest.Description) {
-			Write-Host $manifest.Description
+			Write-Info $manifest.Description
 		}
-		$suiteHeaderPrinted = $true
 	}
 
-	# Discover SQL files matching NNN_*.sql
-	$allFiles = Get-ChildItem -Path $SuiteDir -File | Sort-Object Name
+	# Shared setup files (tests.json defaults + test.json), relative to the tests folder
+	$sharedSetup = @()
+	foreach ($setupPath in $manifest.Setup) {
+		$resolved = Join-Path $testsDir $setupPath
+		if (Test-Path $resolved -PathType Leaf) {
+			$sharedSetup += (ConvertTo-PosixPath $resolved)
+		}
+		else {
+			Write-Warning "Shared setup file not found: $setupPath"
+		}
+	}
+
+	# Suite files NNN_*.sql: 000 = setup, 001-899 = tests, 900-999 = cleanup
+	$setupFiles = @()
 	$mainFiles = @()
 	$cleanupFiles = @()
-
-	foreach ($f in $allFiles) {
-		if ($f.Name -match '^\d{3}_.*\.sql$') {
-			$prefix = [int]($f.Name.Substring(0, 3))
-			if ($prefix -ge 900 -and $prefix -le 999) {
-				$cleanupFiles += $f
-			}
-			else {
-				$mainFiles += $f
-			}
+	foreach ($f in (Get-ChildItem -Path $SuiteDir -File | Sort-Object Name)) {
+		$relative = ConvertTo-PosixPath (Join-Path $SuiteDir $f.Name)
+		if ($f.Name -match '^(\d{3})_.*\.sql$') {
+			$prefix = [int]$matches[1]
+			if ($prefix -ge 900) { $cleanupFiles += $relative }
+			elseif ($prefix -eq 0) { $setupFiles += $relative }
+			else { $mainFiles += $relative }
 		}
 		elseif ($f.Name -ne "test.json") {
 			Write-Warning "Skipping non-matching file in suite: $($f.Name)"
 		}
 	}
 
-	# Branch on isolation mode
 	if ($manifest.Isolation -eq "transaction") {
-		$suiteResult = Invoke-SuiteTransaction -SuiteDir $SuiteDir -Manifest $manifest -MainFiles $mainFiles -CleanupFiles $cleanupFiles -ShowDetail:$ShowDetail
-	}
-	elseif ($manifest.Isolation -eq "database") {
-		# Recreate + restore database before suite
-		Write-Host "  [database isolation] Recreating database..."
-		Recreate-Database
-		if ($Env:DBBACKUPFILE) {
-			Write-Host "  [database isolation] Restoring database..."
-			Restore-Database
-		}
-		Set-CurrentDatabase -databaseName $Env:DBDESTDB
-
-		# Run shared setup files individually
-		$testsDir = "tests"
-		foreach ($setupPath in $manifest.Setup) {
-			$resolved = Join-Path $testsDir $setupPath
-			if (Test-Path $resolved) {
-				if ($ShowDetail) { Write-Host "`n  -- $setupPath (shared setup) --" }
-				Invoke-TestSqlFile -FilePath $resolved -ShowDetail:$ShowDetail | Out-Null
-			}
-			else {
-				Write-Warning "Shared setup file not found: $setupPath"
-			}
-		}
-
-		# Run main files individually
-		$mainFailed = $false
-		foreach ($f in $mainFiles) {
-			if ($ShowDetail) { Write-Host "`n  -- $($f.Name) --" }
-			$fileResult = Invoke-TestSqlFile -FilePath $f.FullName -ShowDetail:$ShowDetail
-			$suiteResult.PassCount += $fileResult.PassCount
-			$suiteResult.FailCount += $fileResult.FailCount
-			if (-not $fileResult.Passed) {
-				if (-not $suiteHeaderPrinted) {
-					Write-Host "`n=== Suite: $($manifest.Name) ==="
-					$suiteHeaderPrinted = $true
-				}
-				if (-not $ShowDetail) { Write-Host "`n  -- $($f.Name) --" }
-				$mainFailed = $true
-				break
-			}
-		}
-
-		if ($cleanupFiles.Count -gt 0 -and ($manifest.AlwaysCleanup -or -not $mainFailed)) {
-			foreach ($f in $cleanupFiles) {
-				if ($ShowDetail) { Write-Host "`n  -- $($f.Name) (cleanup) --" }
-				$cleanupResult = Invoke-TestSqlFile -FilePath $f.FullName -ShowDetail:$ShowDetail
-				if (-not $cleanupResult.Passed -and -not $ShowDetail) {
-					Write-Host "`n  -- $($f.Name) (cleanup) --"
-				}
-				if (-not $cleanupResult.Passed) {
-					Write-Warning "Cleanup file $($f.Name) had issues (non-fatal)"
-				}
-			}
-		}
-
-		$suiteResult.Passed = (-not $mainFailed) -and ($suiteResult.FailCount -eq 0)
+		$result = Invoke-SuiteTransaction -Manifest $manifest -SetupFiles ($sharedSetup + $setupFiles) -MainFiles $mainFiles -ShowDetail:$ShowDetail
+		$mainFailed = -not $result.Passed
 	}
 	else {
-		# "none" — current behavior with shared setup
-		$testsDir = "tests"
-		foreach ($setupPath in $manifest.Setup) {
-			$resolved = Join-Path $testsDir $setupPath
-			if (Test-Path $resolved) {
-				if ($ShowDetail) { Write-Host "`n  -- $setupPath (shared setup) --" }
-				Invoke-TestSqlFile -FilePath $resolved -ShowDetail:$ShowDetail | Out-Null
+		$result = New-TestResult -Name $manifest.Name -IsSuite $true
+		if ($manifest.Isolation -eq "database") {
+			# Recreate / restore failures are reported by those steps; they do not fail the test run itself
+			$failedBefore = $script:DebeeFailed
+			Write-Info "  [database isolation] Recreating database..."
+			Recreate-Database | Out-Host
+			if ($Env:DBBACKUPFILE) {
+				Write-Info "  [database isolation] Restoring database..."
+				Restore-Database | Out-Host
 			}
-			else {
-				Write-Warning "Shared setup file not found: $setupPath"
-			}
-		}
-
-		# Run main phase (stop on first failure)
-		$mainFailed = $false
-		foreach ($f in $mainFiles) {
-			if ($ShowDetail) { Write-Host "`n  -- $($f.Name) --" }
-			$fileResult = Invoke-TestSqlFile -FilePath $f.FullName -ShowDetail:$ShowDetail
-			$suiteResult.PassCount += $fileResult.PassCount
-			$suiteResult.FailCount += $fileResult.FailCount
-
-			if (-not $fileResult.Passed) {
-				if (-not $suiteHeaderPrinted) {
-					Write-Host "`n=== Suite: $($manifest.Name) ==="
-					$suiteHeaderPrinted = $true
-				}
-				if (-not $ShowDetail) { Write-Host "`n  -- $($f.Name) --" }
-				$mainFailed = $true
-				break
+			$script:DebeeFailed = $failedBefore
+			if ($Env:DBDESTDB) {
+				Set-CurrentDatabase -databaseName $Env:DBDESTDB
 			}
 		}
-
-		# Run cleanup phase
-		if ($cleanupFiles.Count -gt 0 -and ($manifest.AlwaysCleanup -or -not $mainFailed)) {
-			foreach ($f in $cleanupFiles) {
-				if ($ShowDetail) { Write-Host "`n  -- $($f.Name) (cleanup) --" }
-				$cleanupResult = Invoke-TestSqlFile -FilePath $f.FullName -ShowDetail:$ShowDetail
-				if (-not $cleanupResult.Passed -and -not $ShowDetail) {
-					Write-Host "`n  -- $($f.Name) (cleanup) --"
-				}
-				if (-not $cleanupResult.Passed) {
-					Write-Warning "Cleanup file $($f.Name) had issues (non-fatal)"
-				}
-			}
-		}
-
-		$suiteResult.Passed = (-not $mainFailed) -and ($suiteResult.FailCount -eq 0)
+		# Shared setup runs file by file and is not counted; 000_* files count like tests
+		[void](Invoke-SuiteFiles -Files $sharedSetup -Manifest $manifest -Result $result -ShowDetail:$ShowDetail -NoCount)
+		$mainFailed = Invoke-SuiteFiles -Files ($setupFiles + $mainFiles) -Manifest $manifest -Result $result -ShowDetail:$ShowDetail -StopOnFailure:(-not $manifest.ContinueOnFailure)
+		$result.Passed = (-not $mainFailed) -and $result.FailCount -eq 0 -and $result.ErrorCount -eq 0
 	}
 
-	$status = if ($suiteResult.Passed) { "PASSED" } else { "FAILED" }
-	if ($suiteResult.Passed) {
-		if ($ShowDetail) {
-			Write-Host "`nSuite $($manifest.Name): $status" -ForegroundColor Green
+	# Cleanup always runs individually, after the rollback in transaction mode
+	if ($cleanupFiles.Count -gt 0 -and ($manifest.AlwaysCleanup -or -not $mainFailed)) {
+		Invoke-CleanupFiles -Files $cleanupFiles -Manifest $manifest -ShowDetail:$ShowDetail
+	}
+
+	$result.Name = $manifest.Name
+	$result.IsSuite = $true
+	if ($result.Passed) {
+		if ($ShowDetail -and -not $Silent) {
+			Write-Host ""
+			Write-Host "Suite $($manifest.Name): PASSED" -ForegroundColor Green
 		}
 	}
 	else {
-		if (-not $suiteHeaderPrinted) {
-			Write-Host "`n=== Suite: $($manifest.Name) ==="
-		}
-		Write-Host "`nSuite $($manifest.Name): $status" -ForegroundColor Red
+		Write-Host ""
+		Write-Host "Error: Suite $($manifest.Name): FAILED" -ForegroundColor Red
 	}
-
-	return $suiteResult
+	return $result
 }
 
+# Run a flat test_*.sql file
+function Invoke-FlatTest {
+	param (
+		[Parameter(Mandatory)]
+		[string]$TestFile,
+		[hashtable]$Manifest,
+		[switch]$ShowDetail
+	)
+
+	$name = Split-Path $TestFile -Leaf
+	if ($ShowDetail) {
+		Write-Host ""
+		Write-Info "--- $name ---"
+	}
+	$result = Invoke-TestSqlFile -FilePath $TestFile -Manifest $Manifest -ShowDetail:$ShowDetail
+	if (-not $ShowDetail -and -not $result.Passed) {
+		Write-Host ""
+		Write-Host "--- $name --- " -NoNewline
+		Write-Host "FAILED" -ForegroundColor Red
+	}
+	$result.IsSuite = $false
+	return $result
+}
+
+# Run SQL test files and test suites from the tests folder (DBTESTSDIR, default tests).
+# Returns $true when every test passed.
 function Run-Tests {
 	param (
 		[string]$Filter = "all",
 		[switch]$ShowDetail
 	)
 
-	$testsDir = "tests"
+	$testsDir = Get-TestsDir
 
-	if (-not (Test-Path $testsDir)) {
+	if (-not (Test-Path $testsDir -PathType Container)) {
 		Write-Warning "Tests directory not found: $testsDir"
-		return
+		return $false
+	}
+
+	if (-not $Env:DBDESTDB) {
+		Write-Host "Error: DBDESTDB not defined in environment" -ForegroundColor Red
+		return $false
 	}
 
 	Set-CurrentDatabase -databaseName $Env:DBDESTDB
 
 	# Discover test items: flat test_*.sql files + test_*/ directories
-	$testItems = @()
-
-	$allEntries = Get-ChildItem -Path $testsDir | Sort-Object Name
-	foreach ($entry in $allEntries) {
-		if ($entry.PSIsContainer -and $entry.Name -like "test_*") {
-			$testItems += @{ Type = "suite"; Path = $entry.FullName; Name = $entry.Name }
+	$testItems = New-Object System.Collections.Generic.List[object]
+	foreach ($entry in (Get-ChildItem -Path $testsDir | Sort-Object Name)) {
+		$relative = ConvertTo-PosixPath (Join-Path $testsDir $entry.Name)
+		if ($entry.PSIsContainer -and $entry.Name.StartsWith("test_")) {
+			$testItems.Add([pscustomobject]@{ Type = "suite"; Path = $relative; Name = $entry.Name })
 		}
-		elseif (-not $entry.PSIsContainer -and $entry.Name -like "test_*.sql") {
-			$testItems += @{ Type = "file"; Path = $entry; Name = $entry.Name }
+		elseif (-not $entry.PSIsContainer -and $entry.Name.StartsWith("test_") -and $entry.Name.EndsWith(".sql")) {
+			$testItems.Add([pscustomobject]@{ Type = "file"; Path = $relative; Name = $entry.Name })
 		}
 	}
 
-	# Apply global ordering from tests/tests.json
-	$testsJsonPath = Join-Path $testsDir "tests.json"
-	if (Test-Path $testsJsonPath) {
-		try {
-			$testsConfig = Get-Content $testsJsonPath -Raw | ConvertFrom-Json
-			if ($testsConfig.order) {
-				$ordered = @()
-				$remaining = [System.Collections.ArrayList]@($testItems)
-				foreach ($name in $testsConfig.order) {
-					for ($i = 0; $i -lt $remaining.Count; $i++) {
-						if ($remaining[$i].Name -eq $name) {
-							$ordered += $remaining[$i]
-							$remaining.RemoveAt($i)
-							break
-						}
-					}
-				}
-				$testItems = $ordered + @($remaining)
+	# Global ordering and defaults from tests.json
+	$config = Read-TestsConfig -TestsDir $testsDir
+	if ($config.Order.Count -gt 0) {
+		$ordered = New-Object System.Collections.Generic.List[object]
+		foreach ($name in $config.Order) {
+			$match = $testItems | Where-Object { $_.Name -ceq $name } | Select-Object -First 1
+			if ($match) {
+				$ordered.Add($match)
+				[void]$testItems.Remove($match)
 			}
 		}
-		catch {
-			Write-Warning "Failed to read ${testsJsonPath}: $_"
-		}
+		$ordered.AddRange($testItems)
+		$testItems = $ordered
 	}
 
-	# Apply filter
-	if ($Filter -ne "all") {
-		$testItems = $testItems | Where-Object { $_.Name -match $Filter }
-	}
+	# Apply filter (substring match, like debee.py / debee.sh)
+	$selected = @($testItems | Where-Object { $Filter -eq "all" -or $_.Name.Contains($Filter) })
 
-	if ($testItems.Count -eq 0) {
+	if ($selected.Count -eq 0) {
 		Write-Warning "No test items found matching filter: $Filter"
-		return
+		return $false
 	}
 
-	$fileCount = ($testItems | Where-Object { $_.Type -eq "file" }).Count
-	$suiteCount = ($testItems | Where-Object { $_.Type -eq "suite" }).Count
+	$fileCount = @($selected | Where-Object { $_.Type -eq "file" }).Count
+	$suiteCount = @($selected | Where-Object { $_.Type -eq "suite" }).Count
 	if ($ShowDetail) {
-		Write-Host "Running $($testItems.Count) test item(s) ($fileCount file(s), $suiteCount suite(s))..."
+		Write-Info "Running $($selected.Count) test item(s) ($fileCount file(s), $suiteCount suite(s))..."
 	}
 
-	$results = @()
-
-	foreach ($item in $testItems) {
+	$flatManifest = Get-DefaultTestManifest -Defaults $config.Defaults
+	$results = New-Object System.Collections.Generic.List[object]
+	foreach ($item in $selected) {
 		if ($item.Type -eq "file") {
-			$results += Invoke-FlatTest -TestFile $item.Path -ShowDetail:$ShowDetail
+			$results.Add((Invoke-FlatTest -TestFile $item.Path -Manifest $flatManifest -ShowDetail:$ShowDetail))
 		}
 		else {
-			$results += Invoke-SuiteTest -SuiteDir $item.Path -ShowDetail:$ShowDetail
+			$results.Add((Invoke-SuiteTest -SuiteDir $item.Path -Defaults $config.Defaults -ShowDetail:$ShowDetail))
 		}
 	}
 
 	# Summary
-	$totalPass = ($results | ForEach-Object { $_.PassCount } | Measure-Object -Sum).Sum
-	$totalFail = ($results | ForEach-Object { $_.FailCount } | Measure-Object -Sum).Sum
-	$errorOnly = ($results | Where-Object { $_.Error -and $_.FailCount -eq 0 }).Count
+	$totalPass = 0; $totalFail = 0; $totalSkip = 0; $totalErrors = 0
+	$suitePassed = 0; $suiteFailed = 0; $filePassed = 0; $fileFailed = 0
+	foreach ($r in $results) {
+		$totalPass += $r.PassCount
+		$totalFail += $r.FailCount
+		$totalSkip += $r.SkipCount
+		# psql errors that are not FAIL assertions, plus runs that died without any counted line
+		$totalErrors += $r.ErrorCount
+		if ($r.Error -and $r.ErrorCount -eq 0 -and $r.FailCount -eq 0) { $totalErrors++ }
+		if ($r.IsSuite) {
+			if ($r.Passed) { $suitePassed++ } else { $suiteFailed++ }
+		}
+		else {
+			if ($r.Passed) { $filePassed++ } else { $fileFailed++ }
+		}
+	}
 
-	$suitePassed = ($results | Where-Object { $_.IsSuite -and $_.Passed }).Count
-	$suiteFailed = ($results | Where-Object { $_.IsSuite -and -not $_.Passed }).Count
-	$filePassed = ($results | Where-Object { -not $_.IsSuite -and $_.Passed }).Count
-	$fileFailed = ($results | Where-Object { -not $_.IsSuite -and -not $_.Passed }).Count
-
-	Write-Host "`n=== Test Summary ==="
-	Write-Host "PASSED: $totalPass" -ForegroundColor Green
-	if ($totalFail -gt 0 -or $errorOnly -gt 0) {
-		$failMsg = "FAILED: $totalFail"
-		if ($errorOnly -gt 0) { $failMsg += " (+$errorOnly error(s))" }
-		Write-Host $failMsg -ForegroundColor Red
+	Write-Host ""
+	Write-Info "=== Test Summary ==="
+	if (-not $Silent) { Write-Host "PASSED: $totalPass" -ForegroundColor Green }
+	if ($totalFail -gt 0 -or $totalErrors -gt 0) {
+		Write-Host "Error: FAILED: $totalFail" -ForegroundColor Red
 	}
 	else {
-		Write-Host "FAILED: $totalFail"
+		Write-Info "FAILED: $totalFail"
 	}
-	Write-Host "Total:  $($totalPass + $totalFail)"
+	if ($totalSkip -gt 0 -and -not $Silent) {
+		Write-Host "SKIPPED: $totalSkip" -ForegroundColor Yellow
+	}
+	if ($totalErrors -gt 0) {
+		Write-Host "Error: ERRORS: $totalErrors" -ForegroundColor Red
+	}
+	Write-Info "Total:  $($totalPass + $totalFail)"
 	if ($suiteCount -gt 0) {
-		Write-Host "Suites: $suitePassed passed, $suiteFailed failed"
+		Write-Info "Suites: $suitePassed passed, $suiteFailed failed"
 	}
 	if ($fileCount -gt 0) {
-		Write-Host "Files:  $filePassed passed, $fileFailed failed"
+		Write-Info "Files:  $filePassed passed, $fileFailed failed"
 	}
+
+	return ($suiteFailed -eq 0 -and $fileFailed -eq 0)
 }
 
 # Define the path to the environment file
@@ -1250,8 +1546,8 @@ else {
 }
 
 if (-not (Test-Path $envFilePath)) {
-	Write-Warning "Could not find $envFilePath"
-	exit
+	Write-Host "Error: Could not find $envFilePath" -ForegroundColor Red
+	exit 1
 }
 
 # Read common env file
@@ -1319,10 +1615,17 @@ function Confirm-Production {
 	}
 	Write-Host ""
 
-	$response = Read-Host '  Type "yes" to proceed (anything else aborts)'
+	# Non-interactive runs (no console, empty stdin) get $null or throw: both abort
+	$response = $null
+	try {
+		$response = Read-Host '  Type "yes" to proceed (anything else aborts)'
+	}
+	catch {
+		$response = $null
+	}
 	Write-Host ""
 
-	if ($response.Trim().ToLower() -ne "yes") {
+	if ($null -eq $response -or "$response".Trim().ToLower() -ne "yes") {
 		Write-Host "Production run aborted by user." -ForegroundColor Red
 		exit 1
 	}
@@ -1365,7 +1668,9 @@ foreach ($o in $Operations) {
   }
   "runTests" {
 			Write-Info "Performing run tests operation..."
-			Run-Tests -Filter $TestFilter -ShowDetail:$TestVerbose
+			if (-not (Run-Tests -Filter $TestFilter -ShowDetail:$TestVerbose)) {
+				$script:DebeeFailed = $true
+			}
   }
   "fullService" {
 			Write-Info "Performing full service operation for us, lazy boys..."
@@ -1380,5 +1685,15 @@ foreach ($o in $Operations) {
 			Exit 1
   }
 	}
+
+	if ($script:DebeeFailed) {
+		Write-Host "Error: Operation failed: $o" -ForegroundColor Red
+		exit 1
+	}
 }
+
+if (-not $Silent) {
+	Write-Host "All operations completed successfully!" -ForegroundColor Green
+}
+exit 0
 

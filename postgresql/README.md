@@ -28,7 +28,7 @@ Debee **does** read configuration, execute your SQL scripts in order, call Postg
 
 - **Operations pipeline** — recreate, restore, migrate, pre/post hooks, ad-hoc scripts, all composable
 - **Numbered migrations** — `XXX_description.sql` files applied in order with range selection
-- **Test runner** — flat test files, suite directories, transaction/database isolation modes
+- **Test runner** — flat test files and suites, transaction/database isolation, project-wide defaults and shared fixtures, a `pg_temp` assertion library (`assert_eq`, `assert_raises`, …), every failure counted
 - **Version table** — track every database object across migrations with JSON, Markdown, CSV, or interactive HTML output
 - **Cross-platform** — PowerShell, Bash, and Python implementations with identical interfaces
 - **Configuration-driven** — everything controlled through `.env` files with environment-specific overrides

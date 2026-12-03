@@ -2,7 +2,8 @@ TESTING
 =======
 
 CRITICAL: The runTests operation executes SQL-based database tests.
-Tests live in a tests/ directory relative to the working directory.
+Tests live in a tests/ directory relative to the working directory (override: DBTESTSDIR).
+runTests exits 1 when any test fails or errors (all three implementations).
 
 RUNNING TESTS
 -------------
@@ -23,183 +24,128 @@ TEST ORGANIZATION — TWO FORMS
 ------------------------------
 
 1. FLAT TEST FILES: Single SQL files named test_*.sql
-   tests/
-   ├── test_connection.sql
-   ├── test_permissions.sql
-   └── test_data_integrity.sql
+   Each runs in its own psql session; helpers + default search_path are loaded first.
 
 2. SUITE DIRECTORIES: Directories named test_*/ with numbered SQL files
    tests/
    └── test_user_permissions/
        ├── test.json              # Optional manifest
-       ├── 001_create_test_user.sql
-       ├── 002_grant_permissions.sql
-       ├── 003_verify_access.sql
+       ├── 000_setup.sql          # Setup phase
+       ├── 001_grant_permissions.sql
+       ├── 002_verify_access.sql
        └── 900_cleanup.sql
 
-Both forms are discovered automatically and can coexist.
+Both forms are discovered automatically and can coexist. Folders not starting with test_
+(e.g. tests/shared/) are not discovered.
 
 SUITE FILE PHASES
 -----------------
-Files organized by numeric prefix:
+  000:      SETUP. In "transaction" isolation runs with ON_ERROR_STOP on together with shared
+            setup; an error = SETUP FAILED, tests do not run. Other modes: runs like a test.
+  001–899:  TESTS. Numeric order. continue_on_failure (default true) keeps running after a failure.
+  900–999:  CLEANUP. Runs if always_cleanup (default true) or nothing failed. Failures = warnings.
 
-  000–899: MAIN PHASE
-    - Setup + execution + verification
-    - Runs in numeric order
-    - Stops on first error or FAIL
-
-  900–999: CLEANUP PHASE
-    - Always runs if always_cleanup is true (default)
-    - Failures logged as warnings, don't fail the suite
-
-SUITE MANIFEST (test.json)
---------------------------
-Optional file in suite directory:
-
+SUITE MANIFEST (test.json) AND PROJECT DEFAULTS (tests.json)
+-------------------------------------------------------------
+tests/tests.json:
 {
-  "name": "User Permissions",
-  "description": "Verify role-based access controls",
-  "always_cleanup": true,
-  "isolation": "transaction",
-  "setup": ["shared/create_schema.sql", "shared/seed_data.sql"]
+  "defaults": {
+    "isolation": "transaction",
+    "always_cleanup": true,
+    "continue_on_failure": true,
+    "search_path": "public, auth, helpers",
+    "setup": ["shared/documents.sql"],
+    "helpers": true
+  },
+  "order": ["test_connection.sql", "test_connectivity"]
 }
 
+Suite test.json may set the same keys plus name, description, inherit_setup.
+Resolution: built-in defaults -> tests.json defaults -> suite test.json.
+
 Fields:
-  name              Display name. Default: folder name humanized
-                    (test_user_permissions → "User Permissions")
-  description       Shown in output header. Optional.
-  always_cleanup    Whether cleanup (900-999) runs on failure. Default: true
-  isolation         Isolation mode: "none", "transaction", "database". Default: "none"
-  setup             Shared setup scripts, paths relative to tests/. Default: []
+  name                 Display name. Default: folder name humanized
+  description          Shown in verbose output
+  isolation            "none" (default), "transaction", "database"
+  always_cleanup       Run 900-999 even after failure. Default: true
+  continue_on_failure  Keep running tests after a failure. Default: true
+                       false = stop at first failing statement (transaction) / file (none, database)
+  search_path          SET search_path = <value> first. Allowed chars: letters digits _ $ " , space
+  setup                Shared setup scripts, relative to tests/. Suite list is APPENDED to defaults list
+  inherit_setup        false = drop the defaults setup list for this suite. Default: true
+  helpers              Load the pg_temp helper library. Default: true
+Unknown keys -> warning "Unknown key(s) in <file>: ...".
+Flat files use defaults search_path + helpers only (never shared setup).
 
 ISOLATION MODES
 ---------------
-
-"none" (default):
-  - No isolation
-  - Each SQL file runs individually against target database
-  - Changes persist after test completes
+"none" (default): each SQL file runs in its own psql session; changes persist.
 
 "transaction":
-  - Wraps all setup + main phase files in BEGIN/ROLLBACK
-  - All changes rolled back automatically
-  - Uses \set ON_ERROR_STOP on
-  - Per-file output via >>>DEBEE_FILE: ...<<< markers
-  - Cleanup files (900-999) still run individually after rollback
-  - Temporary wrapper SQL file created and cleaned up
-  Best for: tests that should leave no trace
+  - Shared setup + 000_* + tests in one BEGIN ... ROLLBACK psql session
+  - Setup phase: ON_ERROR_STOP on
+  - Test phase (continue_on_failure): ON_ERROR_STOP off + ON_ERROR_ROLLBACK on
+    -> every statement has an implicit savepoint; a failing DO block is rolled back alone,
+       the next one still runs; every failure is counted
+  - Session state (set_config, pg_temp objects) shared by all suite files
+  - Markers: >>>DEBEE_FILE: name<<< and >>>DEBEE_PHASE: tests<<<
+  - Cleanup files run individually after the rollback
+  - Wrapper file in the system temp dir, removed afterwards
 
 "database":
-  - Recreates database before suite (calls recreateDatabase)
-  - Restores backup if DBBACKUPFILE configured (calls restoreDatabase)
-  - Switches back to DBDESTDB for test execution
-  - Then runs setup + main files individually (same as "none")
-  Best for: tests needing clean database state with irreversible changes
+  - recreateDatabase (+ restoreDatabase if DBBACKUPFILE) before the suite
+  - Then files run individually (same as "none")
 
-SHARED SETUP SCRIPTS
----------------------
-The "setup" field in test.json specifies SQL files that run before the suite's own files.
-Paths relative to tests/ directory.
+HELPER LIBRARY (pg_temp, PostgreSQL 13+)
+----------------------------------------
+Created before every suite / flat file unless helpers=false. Always call schema-qualified.
+On PG < 13: "debee: test helpers need PostgreSQL 13+, not loaded".
 
-{
-  "setup": ["shared/create_schema.sql", "shared/seed_data.sql"]
-}
+  pg_temp.assert_eq(actual, expected, msg)      IS DISTINCT FROM, null-safe, anycompatible
+  pg_temp.assert_ne(actual, unexpected, msg)
+  pg_temp.assert_true(cond, msg) / assert_false  null fails both
+  pg_temp.assert_null(v, msg) / assert_not_null
+  pg_temp.assert_count(sql, expected, msg)      select count(*) from (<sql>)
+  pg_temp.assert_raises(sql, sqlstate, msg)     sqlstate null = any error; FAIL raised outside
+                                                the handler, so P0001 test failures are never swallowed
+  pg_temp.assert_not_raises(sql, msg)
+  pg_temp.fail(msg) / pass(msg) / skip(msg)
+  pg_temp.ctx_set(key, value)                   session setting debee_ctx.<key>
+  pg_temp.ctx_get(key) -> text, ctx_int, ctx_bigint, ctx_bool, ctx_date, ctx_jsonb
+                                                FAIL if key never set
+Failure message format: "  FAIL: <msg> (expected X, got Y)".
+The helper SQL is embedded byte-identical in all three scripts (DEBEE_TEST_HELPERS_SQL).
 
-Convention: tests/shared/ directory for reusable setup scripts.
-
-Works with all isolation modes:
-  "none"        → setup files run individually
-  "transaction" → setup files included in BEGIN/ROLLBACK wrapper
-  "database"    → setup files run individually after database recreation
-
-GLOBAL TEST ORDERING
---------------------
-Create tests/tests.json to control execution order:
-
-{
-  "order": [
-    "test_connection.sql",
-    "test_connectivity"
-  ]
-}
-
-- Items in "order" run first, in specified order
-- Unlisted items follow alphabetically
-- If tests.json absent, all tests run alphabetically
-- Ordering applied before --test-filter
-
-PASS/FAIL DETECTION
--------------------
-Two checks per test file:
-1. psql exit code — nonzero = automatic FAIL
-2. Output content — scanned for FAIL strings
-
-Output colorized: PASS = green, FAIL = red.
+RESULT DETECTION
+----------------
+Per output line, at most one result, whole words only:
+  FAIL   line has word FAIL
+  ERROR  line has "ERROR:" but no FAIL (SQL error that is not an assertion)
+  SKIP   line has word SKIP
+  PASS   line has word PASS
+Ignored: psql:file:line: prefix; CONTEXT:/QUERY:/STATEMENT:/HINT:/LINE n:/SQL statement "/
+SQL function "/PL/pgSQL function /caret lines (they echo SQL source).
+PASSWORD, BYPASS, FAILED do not count. SELECT result rows with "PASS: ..." count.
+Item passes: no FAIL, no ERROR, psql exit 0.
+Summary: PASSED / FAILED / SKIPPED (if >0) / ERRORS (if >0) / Total / Suites / Files.
 
 OUTPUT MODES
 ------------
-By default, tests run in SILENT MODE — only the summary and any failures are printed.
-This reduces noise when running from CI or AI tools.
-
-Use --test-verbose to see all output including PASS lines (original behavior).
-
-Bash:
-  ./debee.sh -o runTests                    # Silent (default)
-  ./debee.sh -o runTests --test-verbose     # Verbose
-
-PowerShell:
-  .\debee.ps1 -Operations runTests                    # Silent (default)
-  .\debee.ps1 -Operations runTests -TestVerbose       # Verbose
-
-Python:
-  python debee.py -o runTests                    # Silent (default)
-  python debee.py -o runTests --test-verbose     # Verbose
-
-Silent mode (all pass): only shows summary block.
-Silent mode (failure): shows failed test header + FAIL lines + summary.
+Default SILENT: summary + FAIL/ERROR lines only. --test-verbose / -TestVerbose: everything.
 
 TEST FILTERING
 --------------
---test-filter matches against test file/directory names:
+--test-filter / -TestFilter matches test file/directory names (substring). Default "all".
 
-  ./debee.sh -o runTests --test-filter connectivity
-  # Runs only tests with "connectivity" in their name
+INTERNAL FUNCTIONS
+------------------
+debee.py:   _tests_dir, _read_tests_config, _default_manifest, _read_test_manifest,
+            _apply_test_settings, _test_preamble, _run_test_wrapper, _invoke_test_sql_file,
+            _invoke_suite_transaction, _run_suite_files, _run_cleanup_files,
+            _invoke_suite_test, _invoke_flat_test, run_tests; classify_test_line (module)
+debee.sh / debee.ps1: same structure with shell naming.
 
-Default: "all" (runs everything)
-
-HELPER FUNCTIONS (INTERNAL)
----------------------------
-Each orchestrator has these test-related functions:
-
-debee.py:   _read_test_manifest(), _invoke_test_sql_file(),
-            _invoke_flat_test(), _invoke_suite_test(), _invoke_suite_transaction()
-debee.ps1:  Read-TestManifest, Invoke-TestSqlFile,
-            Invoke-FlatTest, Invoke-SuiteTest, Invoke-SuiteTransaction
-debee.sh:   read_test_manifest, invoke_test_sql_file,
-            invoke_flat_test, invoke_suite_test, invoke_suite_transaction
-
-Data structures:
-  debee.py:  TestManifest dataclass, TestResult dataclass
-  debee.ps1: Manifest hashtable with Isolation, Setup keys
-  debee.sh:  _MANIFEST_ISOLATION, _MANIFEST_SETUP globals
-
-JSON parsing in debee.sh uses python3 -c one-liner (Python already required by project).
-
-EXAMPLE SUITE STRUCTURE
------------------------
-tests/
-├── tests.json                     # Global ordering
-├── shared/
-│   ├── create_schema.sql          # Reusable setup
-│   └── seed_data.sql
-├── test_connection.sql            # Flat test
-├── test_connectivity/             # Suite
-│   ├── test.json                  # Manifest with isolation
-│   ├── 001_create_test_user.sql
-│   ├── 002_check_connectivity.sql
-│   └── 900_cleanup.sql
-└── test_permissions/              # Suite
-    ├── test.json
-    ├── 001_setup.sql
-    ├── 002_verify_roles.sql
-    └── 900_drop_test_roles.sql
+TESTING DEBEE ITSELF
+--------------------
+The sibling project ../debee-database runs scenario folders against all three implementations
+(python check.py / make check) and checks helper SQL + --llm parity. See its README.

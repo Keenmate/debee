@@ -84,6 +84,14 @@ Used by `restoreDatabase` (and `fullService`).
 
 See [Operations → Production Confirmation](operations.md#production-confirmation) for details.
 
+### Tests
+
+| Variable | Purpose | Example |
+|----------|---------|---------|
+| `DBTESTSDIR` | Folder with the `runTests` tests (default `tests`) | `db/tests` |
+
+See [Testing](testing.md).
+
 ## Local Overrides Pattern
 
 Use `.debee.env` for settings that vary per developer (credentials, local paths):
