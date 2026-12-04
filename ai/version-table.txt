@@ -3,7 +3,8 @@ VERSION TABLE
 
 CRITICAL: The prepareVersionTable operation generates documentation of all database
 objects found across migration and ad-hoc scripts. The same index lists, shows and
-compares the versions of one object (extract-db-objects.py --list / --show / --diff).
+compares the revisions of one object (extract-db-objects.py --list / --show / --diff),
+also between database versions (start_version_update / stop_version_update).
 
 OVERVIEW
 --------
@@ -60,17 +61,37 @@ PARSING RULES
 Object types: schema, table, view, materialized view, index, function, procedure, trigger
 Operations:   CREATE, CREATE_OR_REPLACE, ALTER (table/view/materialized view/index), DROP
 
-COMPARING VERSIONS
-------------------
+COMPARING AN OBJECT OVER TIME
+-----------------------------
 Run from the project folder:
-  python extract-db-objects.py --list auth.get_user
-  python extract-db-objects.py --show auth.get_user [--version P]   (default -1)
+  python extract-db-objects.py --list auth.get_user                 (revisions, with their version)
+  python extract-db-objects.py --show auth.get_user [--at P]        (default -1)
   python extract-db-objects.py --diff auth.get_user [--from P] [--to P]
+  python extract-db-objects.py --versions                           (all versions)
+  python extract-db-objects.py --changes v23                        (objects changed by v23; or @NNN)
 
 Object: schema.name, name (if unique), schema.table.trigger; --type TYPE when ambiguous.
-Version P: N (1-based), -N (from the end), @NNN (last version as of migration NNN).
---diff default: definition in effect vs the version before it (same overload for routines).
-ALTER versions are shown with the statements back to the last CREATE (table as of that point).
+Revision = one change of one object. Version = a database release (see VERSIONS).
+Point P:
+  N / -N           revision N (1-based) / from the end
+  @NNN             last revision as of migration NNN (all files numbered NNN)
+  vX, vX:component last revision as of the end of version X; the component only when X
+                   exists in several components (default component: main)
+--diff default: definition in effect vs the revision before it (same overload for routines).
+Both points the same revision: "No change: ..." and no diff.
+ALTER revisions are shown with the statements back to the last CREATE (table as of that point).
+
+VERSIONS
+--------
+Read from the calls in numbered migrations (not post-update / ad-hoc scripts):
+  select * from public.start_version_update('23', 'Title', _component := 'main');
+  ...
+  select * from public.stop_version_update('23');
+Positional (_version, _title, _description, _component / _version, _component) or named
+(:= or =>) arguments, literal values only. A version may span several files; one without a
+stop ends at the next start of the same component; one never ended lasts to the last
+migration. A revision belongs to the innermost open version (the last one started).
+The function definitions themselves are not markers.
 
 The index stores pointers (file, start_line, end_line); SQL is cut from the files on demand.
 --diff writes two temp files (<temp>/debee-diff/, removed after a day) and starts DBDIFFTOOL
@@ -96,7 +117,8 @@ from the project folder (the script must be there).
 Parameters:
   --format    json, csv, markdown, html (default: json)
   --output    Report file (default: stdout; messages always on stderr)
-  --list / --show / --diff OBJECT, --version, --from, --to, --type, --tool, --no-cache
+  --list / --show / --diff OBJECT, --at, --from, --to, --type, --tool, --no-cache
+  --versions, --changes POINT
 Exit 1 + "Error: ..." on stderr for unknown objects / versions, unreadable files.
 
 HTML INTERACTIVE DASHBOARD
@@ -140,10 +162,11 @@ SAMPLE OUTPUT (JSON)
     "total_updates": 2,
     "all_updates": [
       {"file": "001_init.sql", "line": 10, "end_line": 20, "operation": "CREATE", "source": "migration",
-       "signature": "integer"},
+       "signature": "integer", "version": "1", "component": "main"},
       {"file": "003_user_updates.sql", "line": 45, "end_line": 60, "operation": "CREATE_OR_REPLACE",
-       "source": "migration", "signature": "integer, text"}
+       "source": "migration", "signature": "integer, text", "version": "2", "component": "main"}
     ]
   }
 ]
 Triggers add "table_name". "signature" (routines only) is null for a DROP without argument list.
+"version" / "component" are null outside start_version_update ... stop_version_update.

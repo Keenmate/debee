@@ -4,14 +4,19 @@
 Reads the migration files of the current folder (NNN_*.sql, the 9N_*.sql post-update scripts and
 999-examples.sql) and every .sql file under DBADHOCDIRECTORY, splits them into SQL statements and
 records every CREATE / ALTER / DROP of a schema, table, view, materialized view, index, function,
-procedure or trigger with its file and line range. An object's changes are its versions.
+procedure or trigger with its file and line range. An object's changes are its revisions. Calls of
+start_version_update / stop_version_update mark the versions (releases) of the database; a version
+may span several files, and every revision made inside one belongs to it.
 
   python extract-db-objects.py --format json --output db-objects.json   # report: json, csv, markdown, html
-  python extract-db-objects.py --list auth.get_user                     # versions of one object
-  python extract-db-objects.py --show auth.get_user --version 2         # SQL of one version (default: latest)
-  python extract-db-objects.py --diff auth.user_info --from @040        # compare two versions
+  python extract-db-objects.py --list auth.get_user                     # revisions of one object
+  python extract-db-objects.py --show auth.get_user --at 2              # SQL of one revision (default: latest)
+  python extract-db-objects.py --diff auth.get_user --from v9 --to v23  # compare two points
+  python extract-db-objects.py --changes v23                            # objects one version changed
 
-The SQL is never copied into the index: versions point into the files and are cut out when shown or
+Points: N / -N (revision), @NNN (as of migration NNN), vX or vX:component (as of the end of version X).
+
+The SQL is never copied into the index: revisions point into the files and are cut out when shown or
 compared. Parsed files are cached in .debee/objects-cache.json by content hash, so only changed files
 are parsed again. --diff opens the tool in DBDIFFTOOL (environment, .debee.env or debee.env), e.g.
   DBDIFFTOOL=WinMergeU.exe /e /u /dl {left_title} /dr {right_title} {left} {right}
@@ -43,7 +48,7 @@ from typing import Dict, List, Optional, Tuple
 
 # --- Constants -------------------------------------------------------------
 
-PARSER_VERSION = 1  # bump when parsing changes: invalidates every cached file
+PARSER_VERSION = 2  # bump when parsing changes: invalidates every cached file
 
 MIGRATION_FILE_PATTERN = re.compile(r'^(\d{3})_.*\.sql$', re.IGNORECASE)
 POST_UPDATE_FILE_PATTERN = re.compile(r'^9(\d)_.*\.sql$', re.IGNORECASE)
@@ -55,12 +60,21 @@ ENV_FILE_NAMES = ('.debee.env', 'debee.env')  # the first file that sets a varia
 
 CACHE_DIRECTORY = Path('.debee')
 CACHE_FILE_NAME = 'objects-cache.json'
-TEMPLATE_PATH = Path('debee') / 'version_table_template.html'
+TEMPLATE_PATH = Path('debee') / 'revision_table_template.html'
 DIFF_TEMP_DIRECTORY_NAME = 'debee-diff'
 DIFF_TEMP_MAX_AGE_SECONDS = 24 * 60 * 60
 
 DEFAULT_SCHEMA = 'public'
 SEARCH_PATH_USER_ENTRY = '$user'
+
+# Version markers: the functions of the version management (positional arguments in order)
+START_VERSION_FUNCTION = 'start_version_update'
+STOP_VERSION_FUNCTION = 'stop_version_update'
+VERSION_FUNCTION_ARGUMENTS = {
+    START_VERSION_FUNCTION: ('_version', '_title', '_description', '_component'),
+    STOP_VERSION_FUNCTION: ('_version', '_component'),
+}
+DEFAULT_COMPONENT = 'main'
 
 DOLLAR_QUOTE_PATTERN = re.compile(r'\$([A-Za-z_][A-Za-z0-9_]*)?\$')
 TYPE_MODIFIER_PATTERN = re.compile(r'\s*\(.*?\)')
@@ -113,7 +127,7 @@ ROUTINE_TYPES = (ObjectType.FUNCTION, ObjectType.PROCEDURE)
 
 
 class ExtractError(Exception):
-    """A problem the user has to fix (unknown object, bad version, unreadable file)."""
+    """A problem the user has to fix (unknown object, bad revision, unreadable file)."""
 
 
 @dataclass
@@ -144,6 +158,22 @@ class ObjectChange:
 
 
 @dataclass
+class VersionMarker:
+    """A start_version_update / stop_version_update call, as parsed from one file."""
+    function_name: str  # START_VERSION_FUNCTION or STOP_VERSION_FUNCTION
+    version: str
+    component: str
+    line: int
+    title: Optional[str] = None
+
+
+@dataclass
+class ParsedFile:
+    changes: List[ObjectChange]
+    markers: List[VersionMarker]
+
+
+@dataclass
 class SqlFile:
     path: Path
     file_name: str  # as reported: the name of a migration, the relative path of an ad-hoc script
@@ -151,11 +181,31 @@ class SqlFile:
     migration_number: Optional[int] = None  # NNN of NNN_*.sql
 
 
+Position = Tuple[int, int]  # (index of the file in run order, line): orders everything that runs
+
+
 @dataclass
-class ObjectVersion:
+class Release:
+    """One version of the database: from its start_version_update to its stop_version_update, or to
+    the next start of the same component when the stop is missing. May span several files."""
+    component: str
+    version: str
+    title: Optional[str]
+    start_file: SqlFile
+    start_line: int
+    end_position: Position
+    end_file: Optional[SqlFile] = None  # where it ended; None when it never did
+    end_line: Optional[int] = None
+    stopped: bool = False  # False: closed by the next start, or still open
+
+
+@dataclass
+class ObjectRevision:
     number: int
     sql_file: SqlFile
     change: ObjectChange
+    position: Position = (0, 0)
+    release: Optional[Release] = None
 
 
 @dataclass
@@ -164,9 +214,9 @@ class DbObject:
     schema: str
     object_name: str
     table_name: Optional[str] = None
-    versions: List[ObjectVersion] = field(default_factory=list)
-    last_version: Optional[ObjectVersion] = None  # the definition in effect (see build_objects)
-    live_overloads: Dict[Optional[Tuple[str, ...]], ObjectVersion] = field(default_factory=dict, repr=False)
+    revisions: List[ObjectRevision] = field(default_factory=list)
+    last_revision: Optional[ObjectRevision] = None  # the definition in effect (see add_revision)
+    live_overloads: Dict[Optional[Tuple[str, ...]], ObjectRevision] = field(default_factory=dict, repr=False)
 
     @property
     def display_name(self) -> str:
@@ -175,6 +225,18 @@ class DbObject:
         if self.object_type is ObjectType.SCHEMA:
             return self.object_name
         return f'{self.schema}.{self.object_name}'
+
+
+@dataclass
+class ProjectIndex:
+    sql_files: List[SqlFile]
+    objects: Dict[tuple, DbObject]
+    releases: List[Release]  # in start order
+
+    @property
+    def has_components(self) -> bool:
+        """More than one component: labels need the component to be unambiguous."""
+        return len({release.component for release in self.releases}) > 1
 
 
 # --- Helpers ---------------------------------------------------------------
@@ -453,7 +515,8 @@ def normalize_argument_type(argument_tokens: List[Token], object_type: ObjectTyp
     return TYPE_ALIASES.get(type_name, type_name)
 
 
-def parse_signature(argument_list_tokens: List[Token], object_type: ObjectType) -> Tuple[str, ...]:
+def split_call_arguments(argument_list_tokens: List[Token]) -> List[List[Token]]:
+    """The tokens of each argument of a parenthesized list, split at top-level commas."""
     arguments = [[]]
     depth = 0
     for token in argument_list_tokens:
@@ -465,7 +528,11 @@ def parse_signature(argument_list_tokens: List[Token], object_type: ObjectType) 
             arguments.append([])
             continue
         arguments[-1].append(token)
-    types = (normalize_argument_type(argument, object_type) for argument in arguments)
+    return arguments
+
+
+def parse_signature(argument_list_tokens: List[Token], object_type: ObjectType) -> Tuple[str, ...]:
+    types = (normalize_argument_type(argument, object_type) for argument in split_call_arguments(argument_list_tokens))
     return tuple(type_name for type_name in types if type_name)
 
 
@@ -650,18 +717,54 @@ def parse_do_block(statement: Statement, default_schema: str) -> List[ObjectChan
     return changes
 
 
-def parse_sql_changes(content: str) -> List[ObjectChange]:
-    """All object changes in one file. Every file starts with the default search_path: debee runs
-    each file in its own psql session."""
+def parse_version_marker(statement: Statement) -> Optional[VersionMarker]:
+    """A start_version_update / stop_version_update call in a SELECT: positional or named arguments
+    (_component := 'x' / _component => 'x'); only literal values are understood."""
+    tokens = statement.tokens
+    if not tokens or tokens[0].kind != 'word' or tokens[0].text != 'select':
+        return None
+    for index, token in enumerate(tokens):
+        if token.kind != 'word' or token.text not in VERSION_FUNCTION_ARGUMENTS:
+            continue
+        cursor = TokenCursor(tokens)
+        cursor.position = index + 1
+        argument_list = cursor.read_parenthesized()
+        if argument_list is None:
+            continue
+        parameter_names = VERSION_FUNCTION_ARGUMENTS[token.text]
+        values = {}
+        for position, argument in enumerate(split_call_arguments(argument_list)):
+            name = parameter_names[position] if position < len(parameter_names) else None
+            if len(argument) >= 3 and argument[0].kind == 'word' and argument[1].kind == argument[2].kind == 'punct' \
+                    and argument[1].text + argument[2].text in (':=', '=>'):
+                name = argument[0].text
+                argument = argument[3:]
+            if name and argument and argument[0].kind in ('string', 'number'):
+                values[name] = argument[0].text.replace("''", "'")
+        if '_version' not in values:
+            return None
+        return VersionMarker(token.text, values['_version'], values.get('_component', DEFAULT_COMPONENT),
+                             token.line, values.get('_title'))
+    return None
+
+
+def parse_sql_file(content: str) -> ParsedFile:
+    """All object changes and version markers in one file. Every file starts with the default
+    search_path: debee runs each file in its own psql session."""
     changes = []
+    markers = []
     default_schema = DEFAULT_SCHEMA
     for statement in split_sql_statements(content):
         if TokenCursor(statement.tokens).is_words('do'):
             changes.extend(parse_do_block(statement, default_schema))
             continue
+        marker = parse_version_marker(statement)
+        if marker is not None:
+            markers.append(marker)
+            continue
         statement_changes, default_schema = parse_statement(statement, default_schema)
         changes.extend(statement_changes)
-    return changes
+    return ParsedFile(changes, markers)
 
 
 def decode_sql(content: bytes) -> str:
@@ -687,14 +790,38 @@ def map_record_to_change(record: dict) -> ObjectChange:
         None if record['signature'] is None else tuple(record['signature']), record['table_name'])
 
 
-def format_version_reference(version: ObjectVersion) -> str:
+def map_marker_to_record(marker: VersionMarker) -> dict:
+    return {'function_name': marker.function_name, 'version': marker.version, 'component': marker.component,
+            'line': marker.line, 'title': marker.title}
+
+
+def map_record_to_marker(record: dict) -> VersionMarker:
+    return VersionMarker(record['function_name'], record['version'], record['component'], record['line'],
+                         record['title'])
+
+
+def strip_version_prefix(version: str) -> str:
+    return version[1:] if version[:1] in ('v', 'V') else version
+
+
+def format_release_label(release: Release, with_component: bool = True) -> str:
+    """v9, or v1.1:keen_auth_permissions for a component other than main — the form --from / --to read."""
+    label = 'v' + strip_version_prefix(release.version)
+    if with_component and release.component != DEFAULT_COMPONENT:
+        label += ':' + release.component
+    return label
+
+
+def format_revision_reference(revision: ObjectRevision) -> str:
     """file:line:OPERATION — the format the HTML dashboard parses."""
-    return f'{version.sql_file.file_name}:{version.change.start_line}:{version.change.operation.value}'
+    return f'{revision.sql_file.file_name}:{revision.change.start_line}:{revision.change.operation.value}'
 
 
-def format_version_title(db_object: DbObject, version: ObjectVersion) -> str:
-    change = version.change
-    return f'{db_object.display_name} v{version.number} - {version.sql_file.file_name}:{change.start_line}-{change.end_line}'
+def format_revision_title(db_object: DbObject, revision: ObjectRevision) -> str:
+    change = revision.change
+    release = f' ({format_release_label(revision.release)})' if revision.release else ''
+    return (f'{db_object.display_name} r{revision.number}{release} - '
+            f'{revision.sql_file.file_name}:{change.start_line}-{change.end_line}')
 
 
 def make_safe_file_name(text: str) -> str:
@@ -828,65 +955,101 @@ def run_diff_tool(command_template: str, placeholders: Dict[str, str]) -> None:
 # --- Management ------------------------------------------------------------
 
 
-def extract_file_changes(sql_files: List[SqlFile], use_cache: bool) -> Dict[str, List[ObjectChange]]:
-    """Object changes per file; files whose content hash is in the cache are not parsed again."""
+def parse_sql_files(sql_files: List[SqlFile], use_cache: bool) -> Dict[str, ParsedFile]:
+    """Changes and version markers per file; files whose content hash is in the cache are not parsed again."""
     cache = read_cache() if use_cache else {}
     cached_files = cache.get('files', {})
     new_cache_files = {}
-    changes_by_file = {}
+    parsed_files = {}
     parsed_count = 0
     for sql_file in sql_files:
         content = read_file_bytes(sql_file.path)
         content_hash = hashlib.sha256(content).hexdigest()
         cached = cached_files.get(sql_file.file_name)
         if cached and cached.get('sha256') == content_hash:
-            changes = [map_record_to_change(record) for record in cached['changes']]
+            parsed_file = ParsedFile([map_record_to_change(record) for record in cached['changes']],
+                                     [map_record_to_marker(record) for record in cached['markers']])
         else:
-            changes = parse_sql_changes(decode_sql(content))
+            parsed_file = parse_sql_file(decode_sql(content))
             parsed_count += 1
-        changes_by_file[sql_file.file_name] = changes
+        parsed_files[sql_file.file_name] = parsed_file
         new_cache_files[sql_file.file_name] = {
-            'sha256': content_hash, 'changes': [map_change_to_record(change) for change in changes]}
+            'sha256': content_hash,
+            'changes': [map_change_to_record(change) for change in parsed_file.changes],
+            'markers': [map_marker_to_record(marker) for marker in parsed_file.markers],
+        }
     print(f'Scanned {len(sql_files)} SQL files ({parsed_count} parsed, {len(sql_files) - parsed_count} from cache)',
           file=sys.stderr)
     if use_cache and (parsed_count or set(cached_files) != set(new_cache_files)):
         save_cache({'parser_version': PARSER_VERSION, 'files': new_cache_files})
-    return changes_by_file
+    return parsed_files
 
 
-def build_objects(sql_files: List[SqlFile], changes_by_file: Dict[str, List[ObjectChange]]) -> Dict[tuple, DbObject]:
-    """Every object with its versions in run order. A routine's last version is the newest
-    definition of an overload that still exists: dropping one overload doesn't hide the others."""
+def add_revision(objects: Dict[tuple, DbObject], revision: ObjectRevision) -> None:
+    """Append a revision to its object. A routine's last revision is the newest definition of an
+    overload that still exists: dropping one overload doesn't hide the others."""
+    change = revision.change
+    key = (change.schema, change.object_name, change.object_type.value, change.table_name or '')
+    db_object = objects.get(key)
+    if db_object is None:
+        db_object = objects[key] = DbObject(change.object_type, change.schema, change.object_name, change.table_name)
+    revision.number = len(db_object.revisions) + 1
+    db_object.revisions.append(revision)
+    db_object.last_revision = revision
+
+    if change.object_type in ROUTINE_TYPES:
+        live_overloads = db_object.live_overloads
+        if change.operation is not Operation.DROP:
+            live_overloads.pop(change.signature, None)
+            live_overloads[change.signature] = revision
+        elif change.signature is None:
+            live_overloads.clear()
+        else:
+            live_overloads.pop(change.signature, None)
+            if live_overloads:
+                db_object.last_revision = list(live_overloads.values())[-1]
+
+
+def build_index(sql_files: List[SqlFile], parsed_files: Dict[str, ParsedFile]) -> ProjectIndex:
+    """Every object with its revisions in run order, and the versions they belong to. A version runs
+    from its start to its stop, or to the next start of its component when the stop is missing;
+    only numbered migrations carry versions (post-update and ad-hoc scripts run outside them)."""
     objects = {}
-    for sql_file in sql_files:
-        for change in changes_by_file[sql_file.file_name]:
-            key = (change.schema, change.object_name, change.object_type.value, change.table_name or '')
-            db_object = objects.get(key)
-            if db_object is None:
-                db_object = objects[key] = DbObject(change.object_type, change.schema, change.object_name,
-                                                    change.table_name)
-            version = ObjectVersion(len(db_object.versions) + 1, sql_file, change)
-            db_object.versions.append(version)
-            db_object.last_version = version
+    releases = []
+    open_releases = {}  # component -> Release; the last one started is the innermost
+    last_migration_index = -1
+    for file_index, sql_file in enumerate(sql_files):
+        parsed_file = parsed_files[sql_file.file_name]
+        carries_versions = sql_file.migration_number is not None
+        if carries_versions:
+            last_migration_index = file_index
+        events = [(change.start_line, 1, change) for change in parsed_file.changes]
+        if carries_versions:
+            events += [(marker.line, 0, marker) for marker in parsed_file.markers]
+        for line, _, event in sorted(events, key=lambda item: item[:2]):
+            position = (file_index, line)
+            if isinstance(event, VersionMarker):
+                previous = open_releases.pop(event.component, None)
+                if previous is not None:
+                    previous.end_position = position
+                    previous.end_file = sql_file
+                    previous.end_line = line
+                    previous.stopped = event.function_name == STOP_VERSION_FUNCTION
+                if event.function_name == START_VERSION_FUNCTION:
+                    release = Release(event.component, event.version, event.title, sql_file, line, position)
+                    releases.append(release)
+                    open_releases[event.component] = release
+                continue
+            release = list(open_releases.values())[-1] if carries_versions and open_releases else None
+            add_revision(objects, ObjectRevision(0, sql_file, event, position, release))
+    for release in open_releases.values():
+        release.end_position = (last_migration_index, sys.maxsize)  # never ended: up to the last migration
+    return ProjectIndex(sql_files, objects, releases)
 
-            if change.object_type in ROUTINE_TYPES:
-                live_overloads = db_object.live_overloads
-                if change.operation is not Operation.DROP:
-                    live_overloads.pop(change.signature, None)
-                    live_overloads[change.signature] = version
-                elif change.signature is None:
-                    live_overloads.clear()
-                else:
-                    live_overloads.pop(change.signature, None)
-                    if live_overloads:
-                        db_object.last_version = list(live_overloads.values())[-1]
-    return objects
 
-
-def extract_objects(use_cache: bool) -> Tuple[List[SqlFile], Dict[tuple, DbObject]]:
+def extract_index(use_cache: bool) -> ProjectIndex:
     sql_files = get_sql_files(read_setting(ADHOC_DIRECTORY_VARIABLE))
-    changes_by_file = extract_file_changes(sql_files, use_cache)
-    return sql_files, build_objects(sql_files, changes_by_file)
+    return build_index(sql_files, parse_sql_files(sql_files, use_cache))
 
 
 def find_object(objects: Dict[tuple, DbObject], reference: str, object_type: Optional[str]) -> DbObject:
@@ -915,62 +1078,97 @@ def find_object(objects: Dict[tuple, DbObject], reference: str, object_type: Opt
     return candidates[0]
 
 
-def resolve_version(db_object: DbObject, point: str) -> ObjectVersion:
-    """A version from N (1-based), -N (from the end) or @NNN (the last version as of migration NNN)."""
-    versions = db_object.versions
+def is_release_point(point: str) -> bool:
+    return point[:1] in ('v', 'V')
+
+
+def parse_migration_point(point: str) -> int:
+    if not point[1:].isdigit():
+        raise ExtractError(f'Invalid point {point}: use N, -N, @NNN or vX')
+    return int(point[1:])
+
+
+def find_release(releases: List[Release], point: str) -> Release:
+    """The version named by vX or vX:component. Without a component, X must belong to one component."""
+    version, _, component = point[1:].partition(':')
+    candidates = [release for release in releases
+                  if strip_version_prefix(release.version) == strip_version_prefix(version)
+                  and (not component or release.component == component)]
+    if not candidates:
+        if not releases:
+            raise ExtractError(f'No version {point}: the migrations have no {START_VERSION_FUNCTION} calls')
+        raise ExtractError(f'No version {point}' + (f' of component {component}' if component else '')
+                           + '. Run --versions to see them.')
+    components = sorted({release.component for release in candidates})
+    if len(components) > 1:
+        labels = ', '.join(f'v{strip_version_prefix(version)}:{name}' for name in components)
+        raise ExtractError(f'{point} is ambiguous: {labels}')
+    return candidates[-1]
+
+
+def resolve_revision(db_object: DbObject, point: str, releases: List[Release]) -> ObjectRevision:
+    """A revision from N (1-based), -N (from the end), @NNN (the last revision as of migration NNN)
+    or vX[:component] (the last revision as of the end of version X)."""
+    revisions = db_object.revisions
     if point.startswith('@'):
-        if not point[1:].isdigit():
-            raise ExtractError(f'Invalid version {point}: use N, -N or @NNN')
-        migration_number = int(point[1:])
-        candidates = [version for version in versions
-                      if version.sql_file.migration_number is not None
-                      and version.sql_file.migration_number <= migration_number]
+        migration_number = parse_migration_point(point)
+        candidates = [revision for revision in revisions
+                      if revision.sql_file.migration_number is not None
+                      and revision.sql_file.migration_number <= migration_number]
         if not candidates:
             raise ExtractError(f'{db_object.display_name} does not exist yet as of migration {point[1:]}')
+        return candidates[-1]
+    if is_release_point(point):
+        release = find_release(releases, point)
+        candidates = [revision for revision in revisions if revision.position <= release.end_position]
+        if not candidates:
+            raise ExtractError(f'{db_object.display_name} does not exist yet as of {format_release_label(release)}')
         return candidates[-1]
     try:
         number = int(point)
     except ValueError:
-        raise ExtractError(f'Invalid version {point}: use N, -N or @NNN')
-    index = number - 1 if number > 0 else len(versions) + number
-    if number == 0 or not 0 <= index < len(versions):
-        raise ExtractError(f'{db_object.display_name} has versions 1..{len(versions)}, not {point}')
-    return versions[index]
+        raise ExtractError(f'Invalid point {point}: use N, -N, @NNN or vX')
+    index = number - 1 if number > 0 else len(revisions) + number
+    if number == 0 or not 0 <= index < len(revisions):
+        raise ExtractError(f'{db_object.display_name} has revisions 1..{len(revisions)}, not {point}')
+    return revisions[index]
 
 
-def get_default_diff_versions(db_object: DbObject) -> Tuple[ObjectVersion, ObjectVersion]:
-    """The definition in effect and the version before it — for a routine, the version before it of
+def get_default_diff_revisions(db_object: DbObject) -> Tuple[ObjectRevision, ObjectRevision]:
+    """The definition in effect and the revision before it — for a routine, the revision before it of
     the same overload, so dropping an old overload doesn't hide the change that matters."""
-    if len(db_object.versions) < 2:
-        raise ExtractError(f'{db_object.display_name} has only one version; nothing to compare')
-    current = db_object.last_version
-    earlier_versions = db_object.versions[:current.number - 1]
-    if not earlier_versions:
-        return current, db_object.versions[-1]
+    if len(db_object.revisions) < 2:
+        raise ExtractError(f'{db_object.display_name} has only one revision; nothing to compare')
+    current = db_object.last_revision
+    earlier_revisions = db_object.revisions[:current.number - 1]
+    if not earlier_revisions:
+        return current, db_object.revisions[-1]
     if db_object.object_type in ROUTINE_TYPES:
-        same_overload = [version for version in earlier_versions
-                         if version.change.signature == current.change.signature]
+        same_overload = [revision for revision in earlier_revisions
+                         if revision.change.signature == current.change.signature]
         if same_overload:
             return same_overload[-1], current
-    return earlier_versions[-1], current
+    return earlier_revisions[-1], current
 
 
-def build_version_text(db_object: DbObject, version: ObjectVersion) -> str:
-    """The SQL of a version, cut from its file. An ALTER is shown with the statements it builds on
-    (back to the last CREATE), so a table's version reads as its definition at that point."""
-    first_index = version.number - 1
-    if version.change.operation is Operation.ALTER:
-        while first_index > 0 and db_object.versions[first_index].change.operation is Operation.ALTER:
+def build_revision_text(db_object: DbObject, revision: ObjectRevision) -> str:
+    """The SQL of a revision, cut from its file. An ALTER is shown with the statements it builds on
+    (back to the last CREATE), so a table's revision reads as its definition at that point."""
+    first_index = revision.number - 1
+    if revision.change.operation is Operation.ALTER:
+        while first_index > 0 and db_object.revisions[first_index].change.operation is Operation.ALTER:
             first_index -= 1
     parts = []
     lines_by_path = {}
-    for part_version in db_object.versions[first_index:version.number]:
-        path = part_version.sql_file.path
+    for part_revision in db_object.revisions[first_index:revision.number]:
+        path = part_revision.sql_file.path
         if path not in lines_by_path:
             lines_by_path[path] = read_file_lines(path)
-        change = part_version.change
-        header = (f'-- v{part_version.number} {part_version.sql_file.file_name}:{change.start_line}-{change.end_line} '
+        change = part_revision.change
+        header = (f'-- r{part_revision.number} {part_revision.sql_file.file_name}:{change.start_line}-{change.end_line} '
                   f'{change.operation.value}')
+        if part_revision.release:
+            header += f' ({format_release_label(part_revision.release)})'
         parts.append(header + '\n' + '\n'.join(lines_by_path[path][change.start_line - 1:change.end_line]))
     return '\n\n'.join(parts) + '\n'
 
@@ -978,10 +1176,10 @@ def build_version_text(db_object: DbObject, version: ObjectVersion) -> str:
 # --- I/O -------------------------------------------------------------------
 
 
-def split_versions_by_source(db_object: DbObject) -> Tuple[List[ObjectVersion], List[ObjectVersion]]:
-    migration_versions = [version for version in db_object.versions if version.sql_file.source is Source.MIGRATION]
-    adhoc_versions = [version for version in db_object.versions if version.sql_file.source is Source.ADHOC]
-    return migration_versions, adhoc_versions
+def split_revisions_by_source(db_object: DbObject) -> Tuple[List[ObjectRevision], List[ObjectRevision]]:
+    migration_revisions = [revision for revision in db_object.revisions if revision.sql_file.source is Source.MIGRATION]
+    adhoc_revisions = [revision for revision in db_object.revisions if revision.sql_file.source is Source.ADHOC]
+    return migration_revisions, adhoc_revisions
 
 
 def get_sorted_objects(objects: Dict[tuple, DbObject]) -> List[DbObject]:
@@ -989,7 +1187,7 @@ def get_sorted_objects(objects: Dict[tuple, DbObject]) -> List[DbObject]:
 
 
 def map_object_to_json(db_object: DbObject) -> dict:
-    last_change = db_object.last_version.change
+    last_change = db_object.last_revision.change
     record = {
         'schema': db_object.schema,
         'object_name': db_object.object_name,
@@ -998,24 +1196,26 @@ def map_object_to_json(db_object: DbObject) -> dict:
     if db_object.table_name:
         record['table_name'] = db_object.table_name
     record.update({
-        'last_update_file': db_object.last_version.sql_file.file_name,
+        'last_update_file': db_object.last_revision.sql_file.file_name,
         'last_update_line': last_change.start_line,
         'last_update_end_line': last_change.end_line,
         'last_update_operation': last_change.operation.value,
-        'last_update_source': db_object.last_version.sql_file.source.value,
-        'total_updates': len(db_object.versions),
+        'last_update_source': db_object.last_revision.sql_file.source.value,
+        'total_updates': len(db_object.revisions),
         'all_updates': [],
     })
-    for version in db_object.versions:
+    for revision in db_object.revisions:
         update = {
-            'file': version.sql_file.file_name,
-            'line': version.change.start_line,
-            'end_line': version.change.end_line,
-            'operation': version.change.operation.value,
-            'source': version.sql_file.source.value,
+            'file': revision.sql_file.file_name,
+            'line': revision.change.start_line,
+            'end_line': revision.change.end_line,
+            'operation': revision.change.operation.value,
+            'source': revision.sql_file.source.value,
         }
         if db_object.object_type in ROUTINE_TYPES:
-            update['signature'] = format_signature(version.change.signature)
+            update['signature'] = format_signature(revision.change.signature)
+        update['version'] = revision.release.version if revision.release else None
+        update['component'] = revision.release.component if revision.release else None
         record['all_updates'].append(update)
     return record
 
@@ -1030,12 +1230,12 @@ def generate_csv(objects: Dict[tuple, DbObject]) -> str:
     writer.writerow(['Schema', 'ObjectName', 'ObjectType', 'LastUpdateFile', 'LastUpdateLine', 'TotalUpdates',
                      'LastUpdateSource', 'AllUpdates'])
     for db_object in get_sorted_objects(objects):
-        all_updates = '; '.join(f'{format_version_reference(version)}({version.sql_file.source.value})'
-                                for version in db_object.versions)
-        last_source = 'Ad-hoc' if db_object.last_version.sql_file.source is Source.ADHOC else 'Migration'
+        all_updates = '; '.join(f'{format_revision_reference(revision)}({revision.sql_file.source.value})'
+                                for revision in db_object.revisions)
+        last_source = 'Ad-hoc' if db_object.last_revision.sql_file.source is Source.ADHOC else 'Migration'
         writer.writerow([db_object.schema, db_object.object_name, db_object.object_type.value,
-                         db_object.last_version.sql_file.file_name, db_object.last_version.change.start_line,
-                         len(db_object.versions), last_source, all_updates])
+                         db_object.last_revision.sql_file.file_name, db_object.last_revision.change.start_line,
+                         len(db_object.revisions), last_source, all_updates])
     return output.getvalue()
 
 
@@ -1046,15 +1246,15 @@ def generate_markdown(objects: Dict[tuple, DbObject]) -> str:
         '|--------|-------------|------|-----------|------|---------|------------------|----------------|',
     ]
     for db_object in get_sorted_objects(objects):
-        migration_versions, adhoc_versions = split_versions_by_source(db_object)
+        migration_revisions, adhoc_revisions = split_revisions_by_source(db_object)
         migration_text = '<br>'.join(escape_markdown(f'{v.sql_file.file_name}:{v.change.start_line}')
-                                     for v in migration_versions) or '-'
+                                     for v in migration_revisions) or '-'
         adhoc_text = '<br>'.join(escape_markdown(f'{v.sql_file.file_name}:{v.change.start_line}')
-                                 for v in adhoc_versions) or '-'
+                                 for v in adhoc_revisions) or '-'
         lines.append(
             f'| {escape_markdown(db_object.schema)} | {escape_markdown(db_object.object_name)} | '
-            f'{db_object.object_type.value} | {escape_markdown(db_object.last_version.sql_file.file_name)} | '
-            f'{db_object.last_version.change.start_line} | {len(db_object.versions)} | {migration_text} | {adhoc_text} |')
+            f'{db_object.object_type.value} | {escape_markdown(db_object.last_revision.sql_file.file_name)} | '
+            f'{db_object.last_revision.change.start_line} | {len(db_object.revisions)} | {migration_text} | {adhoc_text} |')
 
     count_by_type = {}
     count_by_schema = {}
@@ -1062,8 +1262,8 @@ def generate_markdown(objects: Dict[tuple, DbObject]) -> str:
     for db_object in objects.values():
         count_by_type[db_object.object_type.value] = count_by_type.get(db_object.object_type.value, 0) + 1
         count_by_schema[db_object.schema] = count_by_schema.get(db_object.schema, 0) + 1
-        adhoc_update_count += len(split_versions_by_source(db_object)[1])
-    update_count = sum(len(db_object.versions) for db_object in objects.values())
+        adhoc_update_count += len(split_revisions_by_source(db_object)[1])
+    update_count = sum(len(db_object.revisions) for db_object in objects.values())
     lines += [
         '\n## Summary',
         f'- **Total Objects**: {len(objects)}',
@@ -1076,17 +1276,17 @@ def generate_markdown(objects: Dict[tuple, DbObject]) -> str:
 
 
 def map_object_to_dashboard_row(db_object: DbObject) -> dict:
-    migration_versions, adhoc_versions = split_versions_by_source(db_object)
+    migration_revisions, adhoc_revisions = split_revisions_by_source(db_object)
     return {
         'schema': db_object.schema,
         'object_name': db_object.object_name,
         'object_type': db_object.object_type.value,
-        'last_file': db_object.last_version.sql_file.file_name,
-        'last_line': db_object.last_version.change.start_line,
-        'last_operation': db_object.last_version.change.operation.value,
-        'update_count': len(db_object.versions),
-        'migration_updates': '<br>'.join(format_version_reference(v) for v in migration_versions) or '-',
-        'adhoc_updates': '<br>'.join(format_version_reference(v) for v in adhoc_versions) or '-',
+        'last_file': db_object.last_revision.sql_file.file_name,
+        'last_line': db_object.last_revision.change.start_line,
+        'last_operation': db_object.last_revision.change.operation.value,
+        'update_count': len(db_object.revisions),
+        'migration_updates': '<br>'.join(format_revision_reference(v) for v in migration_revisions) or '-',
+        'adhoc_updates': '<br>'.join(format_revision_reference(v) for v in adhoc_revisions) or '-',
     }
 
 
@@ -1121,14 +1321,27 @@ def generate_html(objects: Dict[tuple, DbObject], template: Optional[str]) -> st
     return '\n'.join(lines)
 
 
-def generate_version_list(db_object: DbObject) -> str:
-    lines = [f'{db_object.display_name} ({db_object.object_type.value}), {len(db_object.versions)} version{"" if len(db_object.versions) == 1 else "s"}:']
-    for version in db_object.versions:
-        change = version.change
-        marker = '*' if version is db_object.last_version else ' '
-        line = (f' {marker}{version.number:>3}  {change.operation.value:<17} '
-                f'{version.sql_file.file_name}:{change.start_line}-{change.end_line}')
-        if version.sql_file.source is Source.ADHOC:
+def format_count(count: int, noun: str) -> str:
+    return f'{count} {noun}{"" if count == 1 else "s"}'
+
+
+def format_location(sql_file: SqlFile, line: Optional[int]) -> str:
+    return sql_file.file_name if line is None else f'{sql_file.file_name}:{line}'
+
+
+def generate_revision_list(db_object: DbObject, has_components: bool) -> str:
+    lines = [f'{db_object.display_name} ({db_object.object_type.value}), {format_count(len(db_object.revisions), "revision")}:']
+    labels = {id(revision): format_release_label(revision.release, has_components) if revision.release else ''
+              for revision in db_object.revisions}
+    label_width = max(len(label) for label in labels.values())
+    for revision in db_object.revisions:
+        change = revision.change
+        marker = '*' if revision is db_object.last_revision else ' '
+        line = f' {marker}{revision.number:>3}  '
+        if label_width:
+            line += f'{labels[id(revision)]:<{label_width}}  '
+        line += f'{change.operation.value:<17} {revision.sql_file.file_name}:{change.start_line}-{change.end_line}'
+        if revision.sql_file.source is Source.ADHOC:
             line += '  (ad-hoc)'
         if db_object.object_type in ROUTINE_TYPES:
             signature = format_signature(change.signature)
@@ -1138,12 +1351,84 @@ def generate_version_list(db_object: DbObject) -> str:
     return '\n'.join(lines)
 
 
-def compare_versions(db_object: DbObject, from_version: ObjectVersion, to_version: ObjectVersion,
+def get_revisions_by_release(index: ProjectIndex) -> Dict[int, List[Tuple[DbObject, ObjectRevision]]]:
+    """Revisions per version (keyed by id of the Release), in run order."""
+    revisions_by_release = {}
+    for db_object in index.objects.values():
+        for revision in db_object.revisions:
+            if revision.release:
+                revisions_by_release.setdefault(id(revision.release), []).append((db_object, revision))
+    for revisions in revisions_by_release.values():
+        revisions.sort(key=lambda item: item[1].position)
+    return revisions_by_release
+
+
+def format_release_range(release: Release) -> str:
+    start = format_location(release.start_file, release.start_line)
+    if release.end_file is None:
+        return f'{start} .. (no stop)'
+    if release.end_file is release.start_file:
+        end = f'{release.end_line}'
+        start += '-'
+    else:
+        end = format_location(release.end_file, release.end_line)
+        start += ' .. '
+    return start + end + ('' if release.stopped else ' (ended by the next start, no stop)')
+
+
+def generate_release_list(index: ProjectIndex) -> str:
+    if not index.releases:
+        return f'No versions: the migrations have no {START_VERSION_FUNCTION} calls.'
+    revisions_by_release = get_revisions_by_release(index)
+    labels = [format_release_label(release, index.has_components) for release in index.releases]
+    label_width = max(len(label) for label in labels)
+    lines = []
+    for label, release in zip(labels, index.releases):
+        count = len(revisions_by_release.get(id(release), []))
+        line = f'  {label:<{label_width}}  {format_count(count, "change"):<12} {format_release_range(release)}'
+        if release.title:
+            line += f'  "{release.title.splitlines()[0]}"'
+        lines.append(line)
+    return f'{format_count(len(index.releases), "version")}:\n' + '\n'.join(lines)
+
+
+def generate_change_list(index: ProjectIndex, point: str) -> str:
+    """The object changes of one version (vX) or one migration number (@NNN)."""
+    if is_release_point(point):
+        release = find_release(index.releases, point)
+        changes = get_revisions_by_release(index).get(id(release), [])
+        title = f'{format_release_label(release)}' + (f' "{release.title.splitlines()[0]}"' if release.title else '')
+        lines = [title, f'  {format_release_range(release)}']
+    elif point.startswith('@'):
+        migration_number = parse_migration_point(point)
+        changes = sorted(((db_object, revision) for db_object in index.objects.values()
+                          for revision in db_object.revisions if revision.sql_file.migration_number == migration_number),
+                         key=lambda item: item[1].position)
+        lines = [f'Migration {point[1:]}']
+    else:
+        raise ExtractError(f'Invalid point {point} for --changes: use vX or @NNN')
+    object_count = len({id(db_object) for db_object, _ in changes})
+    lines.append(f'  {format_count(len(changes), "change")} to {format_count(object_count, "object")}:')
+    for db_object, revision in changes:
+        change = revision.change
+        line = (f'    {change.operation.value:<17} {db_object.object_type.value:<17} {db_object.display_name}  '
+                f'r{revision.number}  {revision.sql_file.file_name}:{change.start_line}-{change.end_line}')
+        if db_object.object_type in ROUTINE_TYPES:
+            signature = format_signature(change.signature)
+            line += '  (' + ('all overloads' if signature is None else signature) + ')'
+        lines.append(line)
+    return '\n'.join(lines)
+
+
+def compare_revisions(db_object: DbObject, from_revision: ObjectRevision, to_revision: ObjectRevision,
                      diff_tool: Optional[str]) -> None:
-    left_text = build_version_text(db_object, from_version)
-    right_text = build_version_text(db_object, to_version)
-    left_title = format_version_title(db_object, from_version)
-    right_title = format_version_title(db_object, to_version)
+    left_text = build_revision_text(db_object, from_revision)
+    right_text = build_revision_text(db_object, to_revision)
+    left_title = format_revision_title(db_object, from_revision)
+    right_title = format_revision_title(db_object, to_revision)
+    if from_revision is to_revision:
+        print(f'No change: both points are {left_title}', file=sys.stderr)
+        return
     if not diff_tool:
         sys.stdout.writelines(difflib.unified_diff(
             left_text.splitlines(keepends=True), right_text.splitlines(keepends=True), left_title, right_title))
@@ -1160,52 +1445,69 @@ def compare_versions(db_object: DbObject, from_version: ObjectVersion, to_versio
 
 def parse_arguments(argv: Optional[List[str]]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description='Index database objects in debee migration files; list, show and compare their versions.',
-        epilog='Versions: N (1-based), -N (from the end), @NNN (as of migration NNN). '
-               f'--diff opens {DIFF_TOOL_VARIABLE} (placeholders {{left}} {{right}} {{left_title}} {{right_title}}) '
-               'or prints a unified diff.')
+        description='Index database objects in debee migration files; list, show and compare their revisions.',
+        epilog='Points: N (revision, 1-based), -N (from the end), @NNN (as of migration NNN), vX or vX:component '
+               f'(as of the end of version X). --diff opens {DIFF_TOOL_VARIABLE} (placeholders {{left}} {{right}} '
+               '{left_title} {right_title}) or prints a unified diff.')
     commands = parser.add_mutually_exclusive_group()
-    commands.add_argument('--list', metavar='OBJECT', help='list the versions of an object')
-    commands.add_argument('--show', metavar='OBJECT', help='print the SQL of one version (--version, default -1)')
-    commands.add_argument('--diff', metavar='OBJECT', help='compare two versions (--from, --to)')
+    commands.add_argument('--list', metavar='OBJECT', help='list the revisions of an object')
+    commands.add_argument('--show', metavar='OBJECT', help='print the SQL of an object at one point (--at, default -1)')
+    commands.add_argument('--diff', metavar='OBJECT', help='compare an object at two points (--from, --to)')
+    commands.add_argument('--versions', action='store_true', help='list the versions (start_version_update calls)')
+    commands.add_argument('--changes', metavar='POINT', help='list the object changes of a version (vX) or migration (@NNN)')
     parser.add_argument('--format', choices=['json', 'csv', 'markdown', 'html'], default='json',
                         help='report format (default: json)')
     parser.add_argument('--output', help='report file (default: stdout)')
     parser.add_argument('--type', choices=[object_type.value for object_type in ObjectType],
                         help='object type, when a name is ambiguous')
-    parser.add_argument('--version', default='-1', help='version for --show (default: -1 = latest)')
-    parser.add_argument('--from', dest='from_version', help='older version for --diff (default: the one before --to)')
-    parser.add_argument('--to', dest='to_version', help='newer version for --diff (default: -1 = latest)')
+    parser.add_argument('--at', metavar='POINT', default='-1', help='point for --show (default: -1 = latest revision)')
+    parser.add_argument('--from', metavar='POINT', dest='from_point', help='older point for --diff (default: the revision before --to)')
+    parser.add_argument('--to', metavar='POINT', dest='to_point', help='newer point for --diff (default: -1 = latest revision)')
     parser.add_argument('--tool', help=f'diff tool command (overrides {DIFF_TOOL_VARIABLE})')
     parser.add_argument('--no-cache', action='store_true', help=f'parse every file, ignore {CACHE_DIRECTORY / CACHE_FILE_NAME}')
     return parser.parse_args(argv)
 
 
+def configure_output() -> None:
+    """Redirected output is UTF-8 like the SQL files, not the Windows ANSI code page."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure') and not stream.isatty():
+            stream.reconfigure(encoding='utf-8')
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    configure_output()
     arguments = parse_arguments(argv)
     try:
-        _, objects = extract_objects(use_cache=not arguments.no_cache)
+        index = extract_index(use_cache=not arguments.no_cache)
+        objects = index.objects
 
+        if arguments.versions:
+            print(generate_release_list(index))
+            return 0
+        if arguments.changes:
+            print(generate_change_list(index, arguments.changes))
+            return 0
         if arguments.list or arguments.show or arguments.diff:
             db_object = find_object(objects, arguments.list or arguments.show or arguments.diff, arguments.type)
             if arguments.list:
-                print(generate_version_list(db_object))
+                print(generate_revision_list(db_object, index.has_components))
             elif arguments.show:
-                version = resolve_version(db_object, arguments.version)
-                print(f'-- {format_version_title(db_object, version)}', file=sys.stderr)
-                sys.stdout.write(build_version_text(db_object, version))
+                revision = resolve_revision(db_object, arguments.at, index.releases)
+                print(f'-- {format_revision_title(db_object, revision)}', file=sys.stderr)
+                sys.stdout.write(build_revision_text(db_object, revision))
             else:
-                if arguments.from_version is None and arguments.to_version is None:
-                    from_version, to_version = get_default_diff_versions(db_object)
+                if arguments.from_point is None and arguments.to_point is None:
+                    from_revision, to_revision = get_default_diff_revisions(db_object)
                 else:
-                    to_version = resolve_version(db_object, arguments.to_version or '-1')
-                    if arguments.from_version is not None:
-                        from_version = resolve_version(db_object, arguments.from_version)
-                    elif to_version.number > 1:
-                        from_version = db_object.versions[to_version.number - 2]
+                    to_revision = resolve_revision(db_object, arguments.to_point or '-1', index.releases)
+                    if arguments.from_point is not None:
+                        from_revision = resolve_revision(db_object, arguments.from_point, index.releases)
+                    elif to_revision.number > 1:
+                        from_revision = db_object.revisions[to_revision.number - 2]
                     else:
-                        raise ExtractError(f'v1 is the first version of {db_object.display_name}; nothing before it')
-                compare_versions(db_object, from_version, to_version, arguments.tool or read_setting(DIFF_TOOL_VARIABLE))
+                        raise ExtractError(f'r1 is the first revision of {db_object.display_name}; nothing before it')
+                compare_revisions(db_object, from_revision, to_revision, arguments.tool or read_setting(DIFF_TOOL_VARIABLE))
             return 0
 
         count_by_type = {}

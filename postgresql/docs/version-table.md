@@ -1,6 +1,6 @@
 # Version Table
 
-The `prepareVersionTable` operation generates documentation of all database objects found across your migration and ad-hoc scripts. The same index lets you list, show and compare the versions of one object — a function as it was in migration 040 against today, a table's CREATE plus its ALTERs — in your own diff tool.
+The `prepareVersionTable` operation generates documentation of all database objects found across your migration and ad-hoc scripts. The same index lets you list, show and compare the revisions of one object — a function as it was in version 9 against version 23, a table's CREATE plus its ALTERs — in your own diff tool.
 
 ## Overview
 
@@ -36,7 +36,7 @@ DBVERSIONTABLEFORMATS=html;json;md;csv
 | `DBVERSIONTABLEOUTPUTFOLDER` | Directory for output files (default `.`) | `docs/` |
 | `DBVERSIONTABLEFILENAME` | Base output filename without extension (default `db-objects`) | `db-objects` |
 | `DBADHOCDIRECTORY` | Ad-hoc scripts to include in tracking | `ad-hoc-scripts/` |
-| `DBDIFFTOOL` | Diff tool for `--diff` (see [Comparing versions](#comparing-versions)) | `code --diff {left} {right}` |
+| `DBDIFFTOOL` | Diff tool for `--diff` (see [Comparing an object over time](#comparing-an-object-over-time)) | `code --diff {left} {right}` |
 
 ## What Gets Tracked
 
@@ -64,52 +64,82 @@ CREATE, CREATE OR REPLACE, ALTER (tables, views, materialized views, indexes), D
 ### Per-object information
 - Schema, object name, type (and the table, for triggers)
 - The definition in effect: file, start and end line, operation, source (migration / ad-hoc)
-- Every version: file, start and end line, operation, source, and for routines the argument types
+- Every revision (change): file, start and end line, operation, source, its [version](#versions), and for routines the argument types
 
 **Functions and procedures are tracked per overload.** Their argument types are normalized (names, defaults, typmods and function `OUT` arguments ignored; `int` / `int4` / `integer` and similar aliases unified), so dropping one overload doesn't hide the others: the definition in effect is the newest overload that still exists.
 
 ### Not tracked
 Types, domains, sequences, extensions, grants, `alter function`, and renames (`alter table ... rename to` is recorded as an ALTER of the old name).
 
-## Comparing Versions
+## Comparing an Object Over Time
 
-The index points into your files instead of copying the SQL: a version is shown or compared by cutting its line range out of the file at that moment. Use `extract-db-objects.py` directly from the project folder:
+The index points into your files instead of copying the SQL: a revision is shown or compared by cutting its line range out of the file at that moment. Use `extract-db-objects.py` directly from the project folder:
 
 ```bash
-python extract-db-objects.py --list auth.get_user          # every version, with file:lines and signature
+python extract-db-objects.py --list auth.get_user          # every revision, with version, file:lines and signature
 python extract-db-objects.py --show auth.get_user          # SQL of the definition in effect
-python extract-db-objects.py --show auth.user_info --version @040   # the table as of migration 040
-python extract-db-objects.py --diff auth.get_user          # the definition in effect vs the version before it
-python extract-db-objects.py --diff auth.user_info --from 1 --to -1
+python extract-db-objects.py --show auth.user_info --at v9 # the table as of the end of version 9
+python extract-db-objects.py --diff auth.get_user          # the definition in effect vs the revision before it
+python extract-db-objects.py --diff auth.get_user --from v9 --to v23
+python extract-db-objects.py --diff auth.user_info --from @040 --to -1
+python extract-db-objects.py --versions                    # every version: files, change count, title
+python extract-db-objects.py --changes v23                 # what version 23 changed (or @077: one migration)
 ```
 
 ```
-auth.get_user (function), 5 versions:
-    1  CREATE_OR_REPLACE 002_functions.sql:10-11  (integer)
-    2  CREATE_OR_REPLACE 002_functions.sql:13-21  (integer)
-    3  CREATE_OR_REPLACE 002_functions.sql:23-24  (integer, character varying)
-    4  DROP              003_alter.sql:3-3  (integer)
- *  5  CREATE_OR_REPLACE adhoc/hotfix/fix_user.sql:1-2  (ad-hoc)  (integer, text)
+auth.get_user (function), 5 revisions:
+    1  v1  CREATE_OR_REPLACE 002_functions.sql:10-11  (integer)
+    2  v1  CREATE_OR_REPLACE 002_functions.sql:13-21  (integer)
+    3  v2  CREATE_OR_REPLACE 002_functions.sql:23-24  (integer, character varying)
+    4  v3  DROP              003_alter.sql:3-3  (integer)
+ *  5      CREATE_OR_REPLACE adhoc/hotfix/fix_user.sql:1-2  (ad-hoc)  (integer, text)
   * = definition in effect
 ```
 
+A **revision** is one change of one object; a **version** is a release of your database, see [Versions](#versions).
+
 **Objects** are named `schema.name`, or just `name` when it is unique; triggers `schema.table.trigger`. When a name is ambiguous (an index and a function called the same), add `--type index`.
 
-**Versions** (`--version`, `--from`, `--to`):
+**Points** (`--at`, `--from`, `--to`):
 
 | Form | Means |
 |------|-------|
-| `3` | version 3 |
-| `-1` | the latest version (`-2` the one before it, ...) |
-| `@040` | the last version as of migration `040` |
+| `3` | revision 3 |
+| `-1` | the latest revision (`-2` the one before it, ...) |
+| `@040` | the last revision as of migration `040` (all files numbered `040`) |
+| `v9` | the last revision as of the end of version 9 |
+| `v1.1:keen_auth_permissions` | the same, for a version that exists in several components |
 
-Without `--from` / `--to`, `--diff` compares the definition in effect with the version before it — for a function, the version before it **of the same overload**.
+Without `--from` / `--to`, `--diff` compares the definition in effect with the revision before it — for a function, the revision before it **of the same overload**. When both points are the same revision (nothing changed between `v9` and `v12`), `--diff` says so instead of opening the tool.
 
-**Tables:** a version that is an ALTER is shown together with the statements it builds on, back to the last CREATE, so `--show auth.user_info --version @040` reads as the table's definition at that point and a diff shows the ALTERs added in between.
+**Tables:** a revision that is an ALTER is shown together with the statements it builds on, back to the last CREATE, so `--show auth.user_info --at @040` reads as the table's definition at that point and a diff shows the ALTERs added in between.
+
+### Versions
+
+Versions come from the version-management calls in your numbered migrations:
+
+```sql
+select * from public.start_version_update('23', 'Performance fix', _component := 'main');
+-- ... the changes of version 23, in this file or the next ones ...
+select * from public.stop_version_update('23');
+```
+
+- Arguments may be positional (`_version, _title, _description, _component` / `_version, _component`) or named (`:=`, `=>`); only literal values are read.
+- A version may span several files (`063_update_script_v9_part1.sql` … `part3.sql`).
+- A version without a stop ends where the next version of the same component starts; one that never ends lasts to the last migration. `--versions` marks both.
+- Components (`_component`, default `main`) are tracked separately; a revision belongs to the version started last. Write `v1.1:keen_auth_permissions` when the same version number exists in several components.
+- Post-update (`9N_*.sql`) and ad-hoc scripts run outside versions.
+
+```
+$ python extract-db-objects.py --versions
+  v9    16 changes   063_update_script_v9_part1.sql:24 .. 063_update_script_v9_part3.sql:210  "Move status badges to version level"
+  v22   16 changes   076_update_script_v22.sql:7 .. 077_update_script_v23.sql:18 (ended by the next start, no stop)  "Per-tenant branded email templates"
+  v23   1 change     077_update_script_v23.sql:18-223  "Performance fix for stage.process_imported_ad_objects"
+```
 
 ### Diff tool
 
-`--diff` writes the two versions to temp files named after the object, version and lines (`auth.get_user v3 - 002_functions.sql_23-24.sql`) and starts `DBDIFFTOOL` without waiting for it. Without `DBDIFFTOOL` it prints a unified diff. The variable is read from the environment, `.debee.env` or `debee.env` (put it in `.debee.env`: it's per machine), and can use `{left}`, `{right}`, `{left_title}` and `{right_title}`; without `{left}` the two files are appended.
+`--diff` writes the two revisions to temp files named after the object, revision, version and lines (`auth.get_user r3 (v2) - 002_functions.sql_23-24.sql`) and starts `DBDIFFTOOL` without waiting for it. Without `DBDIFFTOOL` it prints a unified diff. The variable is read from the environment, `.debee.env` or `debee.env` (put it in `.debee.env`: it's per machine), and can use `{left}`, `{right}`, `{left_title}` and `{right_title}`; without `{left}` the two files are appended.
 
 | Tool | `DBDIFFTOOL` |
 |------|--------------|
@@ -139,13 +169,14 @@ DBADHOCDIRECTORY=hotfix-scripts/ python extract-db-objects.py --format html --ou
 |--------|---------|
 | `--format json\|csv\|markdown\|html` | Report format (default `json`) |
 | `--output FILE` | Report file (default stdout; messages always go to stderr) |
-| `--list OBJECT` / `--show OBJECT` / `--diff OBJECT` | Version commands (see above) |
-| `--version`, `--from`, `--to` | Versions for `--show` / `--diff` |
+| `--list OBJECT` / `--show OBJECT` / `--diff OBJECT` | Revision commands (see above) |
+| `--at`, `--from`, `--to` | Points for `--show` / `--diff` |
+| `--versions` / `--changes POINT` | The versions; the changes of one version or migration |
 | `--type TYPE` | Object type when a name is ambiguous |
 | `--tool CMD` | Diff tool for this run |
 | `--no-cache` | Parse every file |
 
-Exit code 1 with an `Error: ...` message on stderr when an object or version doesn't exist or a file can't be read.
+Exit code 1 with an `Error: ...` message on stderr when an object, revision or version doesn't exist or a file can't be read.
 
 ## HTML Interactive Dashboard
 

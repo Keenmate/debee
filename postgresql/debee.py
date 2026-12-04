@@ -1493,8 +1493,9 @@ OPERATIONS  (comma-separated; default: fullService)
   postUpdateScripts    Run the semicolon-separated SQL files in DBPOSTUPDATESCRIPTS (after update).
   prepareVersionTable  Extract DB objects via extract-db-objects.py and emit documentation in the
                        formats from DBVERSIONTABLEFORMATS (json;md;csv;html) to DBVERSIONTABLEOUTPUTFOLDER.
-                       Versions of one object: python extract-db-objects.py --list / --show / --diff
-                       <schema.name>; --diff opens DBDIFFTOOL or prints a unified diff.
+                       Object history: python extract-db-objects.py --list / --show / --diff <schema.name>
+                       (points N, @NNN, vX = end of start_version_update X), --versions, --changes vX;
+                       --diff opens DBDIFFTOOL or prints a unified diff.
   execSql              Run ad-hoc SQL: inline via --sql / -Sql, or a file via --sql-file / -SqlFile.
                        With neither, opens an interactive psql session against the target DB.
   runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and

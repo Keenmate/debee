@@ -39,7 +39,7 @@ CSV output → version-table.txt
 D
 -
 Database isolation → testing.txt
-Diff tool / comparing versions → version-table.txt
+Diff tool / comparing an object over time → version-table.txt
 DBADHOCDIRECTORY → configuration.txt, operations.txt, version-table.txt
 DBBACKUPFILE → configuration.txt, operations.txt
 DBBACKUPTYPE → configuration.txt, operations.txt
@@ -67,7 +67,7 @@ E
 Environment files → configuration.txt
 Environment overrides → configuration.txt
 execSql → operations.txt, cross-platform.txt
-extract-db-objects.py → version-table.txt (--list / --show / --diff, cache)
+extract-db-objects.py → version-table.txt (--list / --show / --diff, --versions, --changes, cache)
 
 F
 -
@@ -139,6 +139,7 @@ runTests → testing.txt
 S
 -
 Shared setup → testing.txt
+start_version_update / stop_version_update → version-table.txt (versions)
 --silent, -q → cross-platform.txt, operations.txt
 Silent mode → operations.txt
 --sql → cross-platform.txt, operations.txt
@@ -162,6 +163,7 @@ V
 -
 --version, -V → cross-platform.txt
 Version flag → cross-platform.txt
+Versions (releases) of the database → version-table.txt
 Version table → version-table.txt
 version_table_template.html → version-table.txt
 
@@ -207,6 +209,9 @@ A: → operations.txt (ad-hoc scripts)
 
 Q: How do I track ad-hoc changes in documentation?
 A: → version-table.txt
+
+Q: How do I compare a function between two versions / migrations?
+A: → version-table.txt (extract-db-objects.py --diff OBJECT --from v9 --to v23)
 
 FEATURES BY CATEGORY
 ====================
