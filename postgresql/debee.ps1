@@ -1785,23 +1785,29 @@ function Run-Tests {
 	return ($suiteFailed -eq 0 -and $fileFailed -eq 0)
 }
 
-# updateDebee and the daily update check: the same steps as DEBEE_UPDATER_PY in debee.py / debee.sh
-$DebeeDefaultUpdateUrl = "https://github.com/KeenMate/debee/releases"
-$DebeeScriptFiles = [ordered]@{ ps1 = "debee.ps1"; sh = "debee.sh"; py = "debee.py" }
-$DebeeFeatureNames = @("AI", "VERSIONTABLE", "DOCS")
-$DebeeOnValues = @("on", "true", "1", "yes")
-$DebeeOffValues = @("off", "false", "0", "no")
-$DebeeManifestPath = "debee/manifest.json"
-$DebeeStateDir = ".debee"
-$DebeeCheckFile = ".debee/update-check.json"
-$DebeeCheckInterval = 24 * 60 * 60
-$DebeeCheckTimeout = 2
-$DebeeDownloadTimeout = 60
-$DebeeFirstRelease = "1.5.0"
-$DebeeVersionPattern = "^[0-9A-Za-z._-]+$"
-$DebeeZipPattern = "^debee-[0-9A-Za-z._-]+\.zip$"
-$DebeeSha256Pattern = "^[0-9a-fA-F]{64}$"
-$DebeeUpdateCommandHint = ".\debee.ps1 -Operations updateDebee"
+# updateDebee and the daily update check: the same steps and messages as DEBEE_UPDATER_PY in debee.py /
+# debee.sh (Python name -> here: fetch_release -> Get-DebeeRelease, get_update_plan -> Get-DebeeUpdatePlan,
+# process_update_actions -> Install-DebeeUpdate, update_debee -> Update-Debee, ...). The functions carry
+# "Debee" in their noun so they are easy to tell from the database operations around them.
+
+#region Constants
+$script:DebeeDefaultUpdateUrl = "https://github.com/KeenMate/debee/releases"
+$script:DebeeScriptFiles = [ordered]@{ ps1 = "debee.ps1"; sh = "debee.sh"; py = "debee.py" }
+$script:DebeeFeatureNames = @("AI", "VERSIONTABLE", "DOCS")
+$script:DebeeOnValues = @("on", "true", "1", "yes")
+$script:DebeeOffValues = @("off", "false", "0", "no")
+$script:DebeeManifestPath = "debee/manifest.json"
+$script:DebeeStateDirectory = ".debee"
+$script:DebeeCheckFile = "$script:DebeeStateDirectory/update-check.json"
+$script:DebeeCheckInterval = 24 * 60 * 60
+$script:DebeeCheckTimeout = 2
+$script:DebeeDownloadTimeout = 60
+$script:DebeeFirstRelease = "1.5.0"
+$script:DebeeVersionPattern = "^[0-9A-Za-z._-]+$"
+$script:DebeeZipPattern = "^debee-[0-9A-Za-z._-]+\.zip$"
+$script:DebeeSha256Pattern = "^[0-9a-fA-F]{64}$"
+$script:DebeeUpdateCommandHint = ".\debee.ps1 -Operations updateDebee"
+#endregion
 
 # Set when the user answers anything but "yes": the operation loop then adds no error line
 $script:DebeeAborted = $false
@@ -1826,6 +1832,12 @@ function Test-DebeeJsonObject {
 	return $Value -is [System.Management.Automation.PSCustomObject]
 }
 
+function Get-DebeeReleaseSourceUrl {
+	$baseUrl = "$Env:DEBEEUPDATEURL".Trim()
+	if ($baseUrl) { return $baseUrl }
+	return $script:DebeeDefaultUpdateUrl
+}
+
 # Comparable key: 1.5 == 1.5.0, 1.5.0-rc1 < 1.5.0, anything unparsable is older than any version
 function Get-DebeeVersionKey {
 	param([string]$Value)
@@ -1843,8 +1855,8 @@ function Get-DebeeVersionKey {
 
 function Compare-DebeeVersion {
 	param([string]$Left, [string]$Right)
-	$leftKey = Get-DebeeVersionKey $Left
-	$rightKey = Get-DebeeVersionKey $Right
+	$leftKey = Get-DebeeVersionKey -Value $Left
+	$rightKey = Get-DebeeVersionKey -Value $Right
 	for ($i = 0; $i -lt [Math]::Max($leftKey.Count, $rightKey.Count); $i++) {
 		if ($i -ge $leftKey.Count) { return -1 }
 		if ($i -ge $rightKey.Count) { return 1 }
@@ -1865,7 +1877,7 @@ function Get-DebeeSha256 {
 	param([byte[]]$Bytes, [string]$Path)
 	if ($Path) {
 		$latin1 = [System.Text.Encoding]::GetEncoding(28591)  # one char per byte: the replace keeps every other byte
-		$text = $latin1.GetString([System.IO.File]::ReadAllBytes((Get-DebeeFullPath $Path)))
+		$text = $latin1.GetString([System.IO.File]::ReadAllBytes((Get-DebeeFullPath -Path $Path)))
 		$Bytes = $latin1.GetBytes($text.Replace("`r`n", "`n"))
 	}
 	$sha = [System.Security.Cryptography.SHA256]::Create()
@@ -1874,97 +1886,102 @@ function Get-DebeeSha256 {
 }
 
 # A file of the release source: GitHub (or another http server) or a local folder
-function Read-DebeeSource {
-	param([string]$Base, [string]$Path, [int]$Timeout)
-	if ($Base -match "^https?://") {
+function Invoke-DebeeReleaseDownload {
+	param([string]$BaseUrl, [string]$Path, [int]$Timeout)
+	if ($BaseUrl -match "^https?://") {
 		$ProgressPreference = "SilentlyContinue"  # the progress bar slows Windows PowerShell 5.1 downloads a lot
 		[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 		$file = [System.IO.Path]::GetTempFileName()
 		try {
-			Invoke-WebRequest -Uri ($Base.TrimEnd("/") + "/" + $Path) -OutFile $file -UseBasicParsing `
+			Invoke-WebRequest -Uri ($BaseUrl.TrimEnd("/") + "/" + $Path) -OutFile $file -UseBasicParsing `
 				-TimeoutSec $Timeout -Headers @{ "User-Agent" = "debee" } -ErrorAction Stop | Out-Null
 			return , [System.IO.File]::ReadAllBytes($file)
 		}
 		finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 	}
-	return , [System.IO.File]::ReadAllBytes((Get-DebeeFullPath (Join-Path $Base $Path)))
+	return , [System.IO.File]::ReadAllBytes((Get-DebeeFullPath -Path (Join-Path $BaseUrl $Path)))
 }
 
-function Get-DebeeReleaseInfo {
-	param([string]$Base, [string]$ReleaseVersion, [int]$Timeout)
+# The release description debee.json ({version, zip, sha256}) of a version, or of the latest release
+function Get-DebeeRelease {
+	param([string]$BaseUrl, [string]$ReleaseVersion, [int]$Timeout)
 	$path = if ($ReleaseVersion) { "download/v$ReleaseVersion/debee.json" } else { "latest/download/debee.json" }
-	$info = [System.Text.Encoding]::UTF8.GetString((Read-DebeeSource $Base $path $Timeout)) | ConvertFrom-Json
-	if (-not (Test-DebeeJsonObject $info) -or $info.version -isnot [string] -or $info.zip -isnot [string] -or
-		$info.sha256 -isnot [string] -or $info.version -cnotmatch $DebeeVersionPattern -or
-		$info.zip -cnotmatch $DebeeZipPattern -or $info.sha256 -cnotmatch $DebeeSha256Pattern) {
+	$bytes = Invoke-DebeeReleaseDownload -BaseUrl $BaseUrl -Path $path -Timeout $Timeout
+	$release = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+	if (-not (Test-DebeeJsonObject -Value $release) -or $release.version -isnot [string] -or $release.zip -isnot [string] -or
+		$release.sha256 -isnot [string] -or $release.version -cnotmatch $script:DebeeVersionPattern -or
+		$release.zip -cnotmatch $script:DebeeZipPattern -or $release.sha256 -cnotmatch $script:DebeeSha256Pattern) {
 		throw "$path is not a debee release description"
 	}
-	return $info
+	return $release
 }
 
-function Split-DebeeList {
+# 'a; b,c' -> a, b, c
+function Split-DebeeSettingList {
 	param([string]$Value)
 	return @(($Value -replace ",", ";").Split(";") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 
-function Get-DebeeSelectedScripts {
+# DEBEESCRIPTS as groups (ps1, sh, py); default the scripts in the folder, else the running one
+function Get-DebeeSelectedScript {
 	param([string]$Running)
 	$value = "$Env:DEBEESCRIPTS".Trim()
 	$scripts = New-DebeeNameSet
 	if (-not $value) {
-		foreach ($group in $DebeeScriptFiles.Keys) {
-			if (Test-Path -LiteralPath $DebeeScriptFiles[$group] -PathType Leaf) { [void]$scripts.Add($group) }
+		foreach ($group in $script:DebeeScriptFiles.Keys) {
+			if (Test-Path -LiteralPath $script:DebeeScriptFiles[$group] -PathType Leaf) { [void]$scripts.Add($group) }
 		}
 		if ($scripts.Count -eq 0) { [void]$scripts.Add($Running) }
 		return , $scripts
 	}
-	foreach ($item in Split-DebeeList $value) {
+	foreach ($item in Split-DebeeSettingList -Value $value) {
 		$group = $item.ToLower().TrimStart(".")
-		if (-not $DebeeScriptFiles.Contains($group)) { throw "DEBEESCRIPTS: unknown script '$item' (use ps1, sh, py)" }
+		if (-not $script:DebeeScriptFiles.Contains($group)) { throw "DEBEESCRIPTS: unknown script '$item' (use ps1, sh, py)" }
 		[void]$scripts.Add($group)
 	}
 	return , $scripts
 }
 
-function Get-DebeeEnabledFeatures {
+# DEBEEFEATURES (NAME:on|off;...) as the set of features that are on; a mistake throws
+function Get-DebeeEnabledFeature {
 	$features = New-DebeeNameSet
-	foreach ($name in $DebeeFeatureNames) { [void]$features.Add($name) }
-	foreach ($item in Split-DebeeList "$Env:DEBEEFEATURES") {
+	foreach ($name in $script:DebeeFeatureNames) { [void]$features.Add($name) }
+	foreach ($item in Split-DebeeSettingList -Value "$Env:DEBEEFEATURES") {
 		$written, $state = $item -split ":", 2
 		$name = $written.Trim().ToUpper()
 		$state = "$state".Trim().ToLower()
-		if ($DebeeFeatureNames -notcontains $name) { throw "DEBEEFEATURES: unknown feature '$($written.Trim())' (use AI, VERSIONTABLE, DOCS)" }
-		if ($DebeeOnValues -contains $state) { [void]$features.Add($name) }
-		elseif ($DebeeOffValues -contains $state) { [void]$features.Remove($name) }
+		if ($script:DebeeFeatureNames -notcontains $name) { throw "DEBEEFEATURES: unknown feature '$($written.Trim())' (use AI, VERSIONTABLE, DOCS)" }
+		if ($script:DebeeOnValues -contains $state) { [void]$features.Add($name) }
+		elseif ($script:DebeeOffValues -contains $state) { [void]$features.Remove($name) }
 		else { throw "DEBEEFEATURES: '$item' must be NAME:on or NAME:off" }
 	}
 	return , $features
 }
 
-# DEBEEFEATURES: NAME:on|off items separated by ; or , (updateDebee validates them)
+# DEBEEFEATURES for one feature: updateDebee reports mistakes; here anything but an off value keeps it on
 function Test-DebeeFeature {
 	param([string]$Name)
-	$enabled = $true
-	foreach ($item in ("$Env:DEBEEFEATURES" -replace ",", ";").Split(";")) {
+	$isEnabled = $true
+	foreach ($item in Split-DebeeSettingList -Value "$Env:DEBEEFEATURES") {
 		$itemName, $state = $item -split ":", 2
-		if ($itemName.Trim().ToUpper() -eq $Name) { $enabled = $DebeeOffValues -notcontains "$state".Trim().ToLower() }
+		if ($itemName.Trim().ToUpper() -eq $Name) { $isEnabled = $script:DebeeOffValues -notcontains "$state".Trim().ToLower() }
 	}
-	return $enabled
+	return $isEnabled
 }
 
 # Version and files of the installed debee/manifest.json; entries with unsafe paths are ignored
-function Read-DebeeManifest {
+function Read-DebeeInstalledManifest {
 	param([string]$Path)
 	$result = @{ Version = ""; Files = (New-DebeeFileMap) }
 	try {
-		$data = [System.IO.File]::ReadAllText((Get-DebeeFullPath $Path)) | ConvertFrom-Json
-		if (-not (Test-DebeeJsonObject $data)) { return $result }
+		$data = [System.IO.File]::ReadAllText((Get-DebeeFullPath -Path $Path)) | ConvertFrom-Json
+		if (-not (Test-DebeeJsonObject -Value $data)) { return $result }
 		$version = if ($null -eq $data.version) { "" } else { $data.version }
-		if ($version -isnot [string] -or ($null -ne $data.files -and -not (Test-DebeeJsonObject $data.files))) { return $result }
+		if ($version -isnot [string] -or ($null -ne $data.files -and -not (Test-DebeeJsonObject -Value $data.files))) { return $result }
 		$result.Version = $version
 		if ($null -eq $data.files) { return $result }
 		foreach ($property in $data.files.PSObject.Properties) {
-			if ((Test-DebeeSafePath $property.Name) -and (Test-DebeeJsonObject $property.Value)) {
+			if ((Test-DebeeSafePath -Path $property.Name) -and (Test-DebeeJsonObject -Value $property.Value)) {
 				$result.Files[$property.Name] = @{ sha256 = "$($property.Value.sha256)"; group = "$($property.Value.group)" }
 			}
 		}
@@ -1976,18 +1993,22 @@ function Read-DebeeManifest {
 # Files of the release's debee/manifest.json, each checked against the extracted zip
 function Read-DebeeReleaseManifest {
 	param([string]$SourceRoot)
-	$manifestPath = Join-Path $SourceRoot $DebeeManifestPath
-	if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "no $DebeeManifestPath" }
+	$manifestPath = Join-Path $SourceRoot $script:DebeeManifestPath
+	if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "no $script:DebeeManifestPath" }
 	$files = $null
 	try { $files = ([System.IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json).files } catch { }
-	if (-not (Test-DebeeJsonObject $files) -or @($files.PSObject.Properties).Count -eq 0) { throw "no files in $DebeeManifestPath" }
+	if (-not (Test-DebeeJsonObject -Value $files) -or @($files.PSObject.Properties).Count -eq 0) {
+		throw "no files in $script:DebeeManifestPath"
+	}
 	$result = New-DebeeFileMap
 	foreach ($property in $files.PSObject.Properties) {
 		$path = $property.Name
-		if (-not (Test-DebeeSafePath $path) -or $path -ceq $DebeeManifestPath) { throw "unsafe path in ${DebeeManifestPath}: $path" }
+		if (-not (Test-DebeeSafePath -Path $path) -or $path -ceq $script:DebeeManifestPath) {
+			throw "unsafe path in $($script:DebeeManifestPath): $path"
+		}
 		$entry = $property.Value
 		$source = Join-Path $SourceRoot $path
-		if (-not (Test-DebeeJsonObject $entry) -or -not (Test-Path -LiteralPath $source -PathType Leaf) -or
+		if (-not (Test-DebeeJsonObject -Value $entry) -or -not (Test-Path -LiteralPath $source -PathType Leaf) -or
 			(Get-DebeeSha256 -Path $source) -cne "$($entry.sha256)") {
 			throw "$path does not match the release manifest"
 		}
@@ -1996,14 +2017,21 @@ function Read-DebeeReleaseManifest {
 	return , $result
 }
 
-function Initialize-DebeeStateDir {
-	$dir = Get-DebeeFullPath $DebeeStateDir
-	if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-	$ignore = Join-Path $dir ".gitignore"
+function Save-DebeeManifest {
+	param([string]$SourceRoot)
+	$manifest = Get-DebeeFullPath -Path $script:DebeeManifestPath
+	New-Item -ItemType Directory -Path (Split-Path -Parent $manifest) -Force -ErrorAction Stop | Out-Null
+	Copy-Item -LiteralPath (Join-Path $SourceRoot $script:DebeeManifestPath) -Destination $manifest -Force -ErrorAction Stop
+}
+
+function Initialize-DebeeStateDirectory {
+	$directory = Get-DebeeFullPath -Path $script:DebeeStateDirectory
+	if (-not (Test-Path -LiteralPath $directory)) { New-Item -ItemType Directory -Path $directory | Out-Null }
+	$ignore = Join-Path $directory ".gitignore"
 	if (-not (Test-Path -LiteralPath $ignore)) { [System.IO.File]::WriteAllText($ignore, "*`n") }  # the folder ignores itself
 }
 
-function Get-DebeeOrdinalSorted {
+function ConvertTo-DebeeSortedArray {
 	param([string[]]$Items)
 	$array = [string[]]@($Items | Where-Object { $_ })
 	[Array]::Sort($array, [StringComparer]::Ordinal)
@@ -2022,42 +2050,42 @@ function Write-DebeeStderr {
 	finally { [Console]::ForegroundColor = $previous }
 }
 
+function Write-DebeeKeptFile {
+	param($Kept)
+	foreach ($keptFile in $Kept) { Write-Host "Left in place, $($keptFile.Reason): $($keptFile.Path)" }
+}
+
 # At most once a day: one line on stderr when a newer release exists. Never fails the run.
 function Invoke-DebeeUpdateCheck {
 	try {
-		if ($DebeeOffValues -contains "$Env:DEBEEUPDATECHECK".Trim().ToLower() -or $Env:CI) { return }
-		$base = "$Env:DEBEEUPDATEURL".Trim()
-		if (-not $base) { $base = $DebeeDefaultUpdateUrl }
+		if ($script:DebeeOffValues -contains "$Env:DEBEEUPDATECHECK".Trim().ToLower() -or $Env:CI) { return }
+		$baseUrl = Get-DebeeReleaseSourceUrl
 		$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-		$fresh = $false
+		$isFresh = $false
 		$latest = ""
 		try {
-			$state = [System.IO.File]::ReadAllText((Get-DebeeFullPath $DebeeCheckFile)) | ConvertFrom-Json
+			$state = [System.IO.File]::ReadAllText((Get-DebeeFullPath -Path $script:DebeeCheckFile)) | ConvertFrom-Json
 			$age = $now - [double]$state.checked
-			$fresh = $state.url -ceq $base -and $age -ge 0 -and $age -lt $DebeeCheckInterval
+			$isFresh = $state.url -ceq $baseUrl -and $age -ge 0 -and $age -lt $script:DebeeCheckInterval
 			if ($state.latest -is [string]) { $latest = $state.latest }
 		}
 		catch { }
-		if (-not $fresh) {
+		if (-not $isFresh) {
 			$latest = ""
-			try { $latest = [string](Get-DebeeReleaseInfo $base $null $DebeeCheckTimeout).version } catch { }
+			try { $latest = [string](Get-DebeeRelease -BaseUrl $baseUrl -ReleaseVersion $null -Timeout $script:DebeeCheckTimeout).version }
+			catch { }  # offline, blocked, a bad answer: the check stays silent
 			try {
-				Initialize-DebeeStateDir
-				$json = [ordered]@{ url = $base; checked = $now; latest = $latest } | ConvertTo-Json -Compress
-				[System.IO.File]::WriteAllText((Get-DebeeFullPath $DebeeCheckFile), $json)
+				Initialize-DebeeStateDirectory
+				$json = [ordered]@{ url = $baseUrl; checked = $now; latest = $latest } | ConvertTo-Json -Compress
+				[System.IO.File]::WriteAllText((Get-DebeeFullPath -Path $script:DebeeCheckFile), $json)
 			}
 			catch { }
 		}
-		if ($latest -and (Compare-DebeeVersion $latest $DebeeVersion) -gt 0) {
-			Write-DebeeStderr "debee $latest is available (you have $DebeeVersion), update with: $DebeeUpdateCommandHint" Yellow
+		if ($latest -and (Compare-DebeeVersion -Left $latest -Right $DebeeVersion) -gt 0) {
+			Write-DebeeStderr -Message "debee $latest is available (you have $DebeeVersion), update with: $script:DebeeUpdateCommandHint" -Color Yellow
 		}
 	}
 	catch { }
-}
-
-function Write-DebeeError {
-	param([string]$Message)
-	Write-Host "Error: $Message" -ForegroundColor Red
 }
 
 function Expand-DebeeRelease {
@@ -2069,7 +2097,7 @@ function Expand-DebeeRelease {
 	$archive = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
 	try {
 		foreach ($entry in $archive.Entries) {
-			if (-not (Test-DebeeSafePath $entry.FullName)) { throw "unsafe path in the release zip: $($entry.FullName)" }
+			if (-not (Test-DebeeSafePath -Path $entry.FullName)) { throw "unsafe path in the release zip: $($entry.FullName)" }
 		}
 	}
 	finally { $archive.Dispose() }
@@ -2077,42 +2105,48 @@ function Expand-DebeeRelease {
 	return $root
 }
 
+function New-DebeeUpdateAction {
+	param([string]$Verb, [string]$Path)
+	return [pscustomobject]@{ Verb = $Verb; Path = $Path }
+}
+
+# What to add, update and remove; local changes in the way (conflicts); files left alone and why
 function Get-DebeeUpdatePlan {
 	param($NewFiles, $OldFiles, $Wanted)
 	$actions = New-Object System.Collections.Generic.List[object]
 	$conflicts = New-Object System.Collections.Generic.List[string]
 	$kept = New-Object System.Collections.Generic.List[object]
-	foreach ($path in Get-DebeeOrdinalSorted @($Wanted)) {
+	foreach ($path in ConvertTo-DebeeSortedArray -Items @($Wanted)) {
 		if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-			$actions.Add(@("add", $path))
+			$actions.Add((New-DebeeUpdateAction -Verb "add" -Path $path))
 			continue
 		}
 		$current = Get-DebeeSha256 -Path $path
 		if ($current -ceq $NewFiles[$path].sha256) { continue }
 		$installed = if ($OldFiles.ContainsKey($path)) { $OldFiles[$path].sha256 } else { "" }
 		if ($installed -and $current -cne $installed) { $conflicts.Add($path) }
-		$actions.Add(@("update", $path))
+		$actions.Add((New-DebeeUpdateAction -Verb "update" -Path $path))
 	}
 	$others = New-DebeeNameSet
 	foreach ($path in @($OldFiles.Keys) + @($NewFiles.Keys)) { if (-not $Wanted.Contains($path)) { [void]$others.Add($path) } }
-	foreach ($path in Get-DebeeOrdinalSorted @($others)) {
+	foreach ($path in ConvertTo-DebeeSortedArray -Items @($others)) {
 		if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
 		$installed = if ($OldFiles.ContainsKey($path)) { $OldFiles[$path].sha256 } else { "" }
 		$released = if ($NewFiles.ContainsKey($path)) { $NewFiles[$path].sha256 } else { "" }
 		if (-not $installed) {
-			$kept.Add(@($path, "not installed by updateDebee"))
+			$kept.Add([pscustomobject]@{ Path = $path; Reason = "not installed by updateDebee" })
 		}
 		elseif (@($installed, $released) -ccontains (Get-DebeeSha256 -Path $path)) {
-			$actions.Add(@("remove", $path))
+			$actions.Add((New-DebeeUpdateAction -Verb "remove" -Path $path))
 		}
 		else {
-			$kept.Add(@($path, "changed locally"))
+			$kept.Add([pscustomobject]@{ Path = $path; Reason = "changed locally" })
 		}
 	}
-	return @{ Actions = $actions; Conflicts = $conflicts; Kept = $kept }
+	return [pscustomobject]@{ Actions = $actions; Conflicts = $conflicts; Kept = $kept }
 }
 
-function Remove-DebeeEmptyFolders {
+function Remove-DebeeEmptyFolder {
 	param([string]$Path)
 	$folder = Split-Path -Parent $Path
 	while ($folder -and ($folder -replace "\\", "/").Split("/")[0] -eq "debee" -and (Test-Path -LiteralPath $folder -PathType Container) `
@@ -2124,59 +2158,58 @@ function Remove-DebeeEmptyFolders {
 
 function Get-DebeeStagedPath {
 	param([string]$Path)
-	return (Get-DebeeFullPath $Path) + ".debee-new"
+	return (Get-DebeeFullPath -Path $Path) + ".debee-new"
 }
 
-function Remove-DebeeStagedFiles {
+function Remove-DebeeStagedFile {
 	param($Steps)
 	foreach ($step in $Steps) {
-		$staged = Get-DebeeStagedPath $step[1]
-		if ($step[0] -ne "remove" -and (Test-Path -LiteralPath $staged)) { Remove-Item -LiteralPath $staged -Force }
+		$staged = Get-DebeeStagedPath -Path $step.Path
+		if ($step.Verb -ne "remove" -and (Test-Path -LiteralPath $staged)) { Remove-Item -LiteralPath $staged -Force }
 	}
 }
 
 # Stage every new file and back up every replaced one, then swap them in; on an error undo what was done
 function Install-DebeeUpdate {
-	param($Actions, [string]$SourceRoot, [string]$BackupDir)
+	param($Actions, [string]$SourceRoot, [string]$BackupDirectory)
 	$ErrorActionPreference = "Stop"
 	$steps = New-Object System.Collections.Generic.List[object]
 	foreach ($action in $Actions) { $steps.Add($action) }
-	$steps.Add(@($(if (Test-Path -LiteralPath $DebeeManifestPath -PathType Leaf) { "update" } else { "add" }), $DebeeManifestPath))
+	$manifestVerb = if (Test-Path -LiteralPath $script:DebeeManifestPath -PathType Leaf) { "update" } else { "add" }
+	$steps.Add((New-DebeeUpdateAction -Verb $manifestVerb -Path $script:DebeeManifestPath))
 	try {
 		foreach ($step in $steps) {
-			$verb, $path = $step
-			$target = Get-DebeeFullPath $path
-			if ($verb -ne "add" -and (Test-Path -LiteralPath $target -PathType Leaf)) {
-				$copy = Get-DebeeFullPath (Join-Path $BackupDir $path)
+			$target = Get-DebeeFullPath -Path $step.Path
+			if ($step.Verb -ne "add" -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+				$copy = Get-DebeeFullPath -Path (Join-Path $BackupDirectory $step.Path)
 				New-Item -ItemType Directory -Path (Split-Path -Parent $copy) -Force | Out-Null
 				Copy-Item -LiteralPath $target -Destination $copy -Force
 			}
-			if ($verb -ne "remove") {
-				$staged = Get-DebeeStagedPath $path
+			if ($step.Verb -ne "remove") {
+				$staged = Get-DebeeStagedPath -Path $step.Path
 				New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-				Copy-Item -LiteralPath (Join-Path $SourceRoot $path) -Destination $staged -Force
-				if ($path.EndsWith(".sh") -and ($IsLinux -or $IsMacOS)) { chmod 755 $staged }
+				Copy-Item -LiteralPath (Join-Path $SourceRoot $step.Path) -Destination $staged -Force
+				if ($step.Path.EndsWith(".sh") -and ($IsLinux -or $IsMacOS)) { chmod 755 $staged }
 			}
 		}
 	}
 	catch {
-		Remove-DebeeStagedFiles $steps
+		Remove-DebeeStagedFile -Steps $steps
 		throw
 	}
 	$done = New-Object System.Collections.Generic.List[object]
 	try {
 		foreach ($step in $steps) {
-			$verb, $path = $step
-			$target = Get-DebeeFullPath $path
-			if ($verb -eq "remove") {
+			$target = Get-DebeeFullPath -Path $step.Path
+			if ($step.Verb -eq "remove") {
 				Remove-Item -LiteralPath $target -Force
-				Remove-DebeeEmptyFolders $path
+				Remove-DebeeEmptyFolder -Path $step.Path
 			}
 			elseif (Test-Path -LiteralPath $target -PathType Leaf) {
-				[System.IO.File]::Replace((Get-DebeeStagedPath $path), $target, [NullString]::Value)
+				[System.IO.File]::Replace((Get-DebeeStagedPath -Path $step.Path), $target, [NullString]::Value)
 			}
 			else {
-				[System.IO.File]::Move((Get-DebeeStagedPath $path), $target)
+				[System.IO.File]::Move((Get-DebeeStagedPath -Path $step.Path), $target)
 			}
 			$done.Add($step)
 		}
@@ -2185,157 +2218,150 @@ function Install-DebeeUpdate {
 		$message = $_.Exception.Message
 		try {
 			for ($i = $done.Count - 1; $i -ge 0; $i--) {
-				$verb, $path = $done[$i]
-				$target = Get-DebeeFullPath $path
-				if ($verb -eq "add") {
+				$step = $done[$i]
+				$target = Get-DebeeFullPath -Path $step.Path
+				if ($step.Verb -eq "add") {
 					Remove-Item -LiteralPath $target -Force
-					Remove-DebeeEmptyFolders $path
+					Remove-DebeeEmptyFolder -Path $step.Path
 				}
 				else {
 					New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-					Copy-Item -LiteralPath (Get-DebeeFullPath (Join-Path $BackupDir $path)) -Destination $target -Force
+					Copy-Item -LiteralPath (Get-DebeeFullPath -Path (Join-Path $BackupDirectory $step.Path)) -Destination $target -Force
 				}
 			}
-			Remove-DebeeStagedFiles $steps
+			Remove-DebeeStagedFile -Steps $steps
 		}
 		catch {
-			throw "$message; undoing it failed too ($($_.Exception.Message)), copies of the replaced files are in $BackupDir"
+			throw "$message; undoing it failed too ($($_.Exception.Message)), copies of the replaced files are in $BackupDirectory"
 		}
 		throw "$message; nothing was changed"
 	}
 }
 
-# updateDebee: install a release in the current folder
-function Invoke-DebeeUpdate {
+function Confirm-DebeeUpdate {
+	$answer = $null
+	try { $answer = Read-Host 'Type "yes" to update (anything else aborts)' } catch { $answer = $null }
+	return ($null -ne $answer -and "$answer".Trim().ToLower() -eq "yes")
+}
+
+# updateDebee: install a release in the current folder. Fails through Set-Failed like the other operations.
+function Update-Debee {
 	param([string]$ToVersion, [switch]$AssumeYes, [switch]$Force)
-	$base = "$Env:DEBEEUPDATEURL".Trim()
-	if (-not $base) { $base = $DebeeDefaultUpdateUrl }
+	$baseUrl = Get-DebeeReleaseSourceUrl
 	$ToVersion = "$ToVersion".Trim()
 	if ($ToVersion -match "^v") { $ToVersion = $ToVersion.Substring(1) }
 	try {
-		$scripts = Get-DebeeSelectedScripts "ps1"
-		$features = Get-DebeeEnabledFeatures
+		$scripts = Get-DebeeSelectedScript -Running "ps1"
+		$features = Get-DebeeEnabledFeature
 	}
 	catch {
-		Write-DebeeError $_.Exception.Message
-		return $false
+		Set-Failed $_.Exception.Message
+		return
 	}
-	try { $info = Get-DebeeReleaseInfo $base $ToVersion $DebeeDownloadTimeout }
+	try { $release = Get-DebeeRelease -BaseUrl $baseUrl -ReleaseVersion $ToVersion -Timeout $script:DebeeDownloadTimeout }
 	catch {
 		if ($ToVersion) {
-			Write-DebeeError ("cannot read the release $ToVersion from ${base}: $($_.Exception.Message)" +
-				" (updateDebee installs releases from $DebeeFirstRelease on)")
+			Set-Failed ("cannot read the release $ToVersion from ${baseUrl}: $($_.Exception.Message)" +
+				" (updateDebee installs releases from $script:DebeeFirstRelease on)")
 		}
 		else {
-			Write-DebeeError "cannot read the release from ${base}: $($_.Exception.Message)"
+			Set-Failed "cannot read the release from ${baseUrl}: $($_.Exception.Message)"
 		}
-		return $false
+		return
 	}
-	$releaseVersion = $info.version
-	if (-not $ToVersion -and (Compare-DebeeVersion $releaseVersion $DebeeVersion) -lt 0) {
+	$releaseVersion = $release.version
+	if (-not $ToVersion -and (Compare-DebeeVersion -Left $releaseVersion -Right $DebeeVersion) -lt 0) {
 		Write-Host "debee $DebeeVersion is newer than the latest release $releaseVersion, nothing to update"
-		return $true
+		return
 	}
 
 	$folder = Join-Path ([System.IO.Path]::GetTempPath()) ("debee-update-" + [guid]::NewGuid().ToString("N"))
 	New-Item -ItemType Directory -Path $folder | Out-Null
 	try {
-		try { $archive = Read-DebeeSource $base "download/v$releaseVersion/$($info.zip)" $DebeeDownloadTimeout }
+		try { $archive = Invoke-DebeeReleaseDownload -BaseUrl $baseUrl -Path "download/v$releaseVersion/$($release.zip)" -Timeout $script:DebeeDownloadTimeout }
 		catch {
-			Write-DebeeError "cannot download $($info.zip): $($_.Exception.Message)"
-			return $false
+			Set-Failed "cannot download $($release.zip): $($_.Exception.Message)"
+			return
 		}
-		if ((Get-DebeeSha256 -Bytes $archive) -cne $info.sha256.ToLower()) {
-			Write-DebeeError "$($info.zip): SHA-256 does not match the release, nothing was changed"
-			return $false
+		if ((Get-DebeeSha256 -Bytes $archive) -cne $release.sha256.ToLower()) {
+			Set-Failed "$($release.zip): SHA-256 does not match the release, nothing was changed"
+			return
 		}
 		try {
-			$sourceRoot = Expand-DebeeRelease $archive $folder
-			$newFiles = Read-DebeeReleaseManifest $sourceRoot
+			$sourceRoot = Expand-DebeeRelease -Bytes $archive -Folder $folder
+			$newFiles = Read-DebeeReleaseManifest -SourceRoot $sourceRoot
 		}
 		catch {
-			Write-DebeeError "$($info.zip): $($_.Exception.Message)"
-			return $false
+			Set-Failed "$($release.zip): $($_.Exception.Message)"
+			return
 		}
 
-		$old = Read-DebeeManifest $DebeeManifestPath
-		$installedVersion = if ($old.Version -cmatch $DebeeVersionPattern) { $old.Version } else { $DebeeVersion }
+		$installed = Read-DebeeInstalledManifest -Path $script:DebeeManifestPath
+		$installedVersion = if ($installed.Version -cmatch $script:DebeeVersionPattern) { $installed.Version } else { $DebeeVersion }
 		$wanted = New-DebeeNameSet
 		foreach ($path in $newFiles.Keys) {
 			$group = $newFiles[$path].group
 			if ($scripts.Contains($group) -or $features.Contains($group)) { [void]$wanted.Add($path) }
 		}
-		try { $plan = Get-DebeeUpdatePlan $newFiles $old.Files $wanted }
+		try { $plan = Get-DebeeUpdatePlan -NewFiles $newFiles -OldFiles $installed.Files -Wanted $wanted }
 		catch {
-			Write-DebeeError "cannot compare the files in this folder: $($_.Exception.Message)"
-			return $false
+			Set-Failed "cannot compare the files in this folder: $($_.Exception.Message)"
+			return
 		}
 
 		if ($plan.Actions.Count -eq 0) {
 			if ($installedVersion -cne $releaseVersion) {
-				try {
-					$manifest = Get-DebeeFullPath $DebeeManifestPath
-					New-Item -ItemType Directory -Path (Split-Path -Parent $manifest) -Force -ErrorAction Stop | Out-Null
-					Copy-Item -LiteralPath (Join-Path $sourceRoot $DebeeManifestPath) -Destination $manifest -Force -ErrorAction Stop
-				}
+				try { Save-DebeeManifest -SourceRoot $sourceRoot }
 				catch {
-					Write-DebeeError "cannot write ${DebeeManifestPath}: $($_.Exception.Message)"
-					return $false
+					Set-Failed "cannot write $($script:DebeeManifestPath): $($_.Exception.Message)"
+					return
 				}
 			}
 			Write-Host "debee $releaseVersion is installed, nothing to update"
-			foreach ($item in $plan.Kept) { Write-Host "Left in place, $($item[1]): $($item[0])" }
-			return $true
+			Write-DebeeKeptFile -Kept $plan.Kept
+			return
 		}
 
 		if ($installedVersion -cne $releaseVersion) { Write-Host "debee $installedVersion -> $releaseVersion" }
 		else { Write-Host "debee $releaseVersion" }
-		foreach ($action in $plan.Actions) { Write-Host ("  " + $action[0].PadRight(7) + " " + $action[1]) }
-		foreach ($item in $plan.Kept) { Write-Host "Left in place, $($item[1]): $($item[0])" }
+		foreach ($action in $plan.Actions) { Write-Host ("  " + $action.Verb.PadRight(7) + " " + $action.Path) }
+		Write-DebeeKeptFile -Kept $plan.Kept
 		foreach ($action in $plan.Actions) {
-			if ($action[0] -eq "remove" -and $action[1] -ceq $DebeeScriptFiles["ps1"]) {
+			if ($action.Verb -eq "remove" -and $action.Path -ceq $script:DebeeScriptFiles["ps1"]) {
 				Write-Host "Warning: debee.ps1 removes itself (ps1 is not in DEBEESCRIPTS)" -ForegroundColor Yellow
 			}
 		}
-		$backupDir = "$DebeeStateDir/backup/$installedVersion-" + (Get-Date -Format "yyyyMMddHHmmss")
+		$backupDirectory = "$script:DebeeStateDirectory/backup/$installedVersion-" + (Get-Date -Format "yyyyMMddHHmmss")
 		if ($plan.Conflicts.Count -gt 0 -and -not $Force) {
-			Write-DebeeError ("changed locally since the last update: " + ($plan.Conflicts -join ", ") +
-				". Run again with -Force to overwrite them (copies go to $backupDir)")
-			return $false
+			Set-Failed ("changed locally since the last update: " + ($plan.Conflicts -join ", ") +
+				". Run again with -Force to overwrite them (copies go to $backupDirectory)")
+			return
 		}
 
-		if (-not $AssumeYes) {
-			$answer = $null
-			try { $answer = Read-Host 'Type "yes" to update (anything else aborts)' } catch { $answer = $null }
-			if ($null -eq $answer -or "$answer".Trim().ToLower() -ne "yes") {
-				Write-DebeeError "Update aborted by user."
-				$script:DebeeAborted = $true
-				return $false
-			}
+		if (-not $AssumeYes -and -not (Confirm-DebeeUpdate)) {
+			$script:DebeeAborted = $true
+			Set-Failed "Update aborted by user."
+			return
 		}
 
 		try {
-			Initialize-DebeeStateDir
-			Install-DebeeUpdate $plan.Actions $sourceRoot $backupDir
+			Initialize-DebeeStateDirectory
+			Install-DebeeUpdate -Actions $plan.Actions -SourceRoot $sourceRoot -BackupDirectory $backupDirectory
 		}
 		catch {
-			Write-DebeeError "update failed: $($_.Exception.Message)"
-			return $false
+			Set-Failed "update failed: $($_.Exception.Message)"
+			return
 		}
 	}
 	finally { Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue }
 
 	$count = $plan.Actions.Count
 	Write-Host "Updated debee to $releaseVersion ($count $(if ($count -eq 1) { 'file' } else { 'files' }))" -ForegroundColor Green
-	foreach ($action in $plan.Actions) {
-		if ($action[0] -ne "add") {
-			Write-Host "Copies of the replaced files: $backupDir"
-			break
-		}
+	if (@($plan.Actions | Where-Object { $_.Verb -ne "add" }).Count -gt 0) {
+		Write-Host "Copies of the replaced files: $backupDirectory"
 	}
 	$notes = "debee/release-notes/$releaseVersion.md"
 	if (Test-Path -LiteralPath $notes -PathType Leaf) { Write-Host "Release notes: $notes" }
-	return $true
 }
 
 if ($Operations -contains "updateDebee" -and $Operations.Count -gt 1) {
@@ -2492,9 +2518,7 @@ foreach ($o in $Operations) {
   }
   "updateDebee" {
 			Write-Info "Performing update debee operation..."
-			if (-not (Invoke-DebeeUpdate -ToVersion $ToVersion -AssumeYes:$Yes -Force:$Force)) {
-				$script:DebeeFailed = $true
-			}
+			Update-Debee -ToVersion $ToVersion -AssumeYes:$Yes -Force:$Force
   }
   "fullService" {
 			Write-Info "Performing full service operation for us, lazy boys..."
