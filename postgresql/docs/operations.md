@@ -15,6 +15,7 @@ Debee provides composable operations that can be run individually or combined. E
 | `execSql` | Executes a SQL file, inline SQL, or opens interactive psql |
 | `runTests` | Runs test files and suites (see [Testing](testing.md)) |
 | `fullService` | Runs all operations in sequence: recreate → restore → pre-update → update → post-update |
+| `updateDebee` | Updates debee itself in the project folder from its releases (see [Updating](updating.md)) |
 
 ## Running Operations
 

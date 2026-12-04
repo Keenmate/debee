@@ -61,6 +61,15 @@ Safety:
 Tests:
   DBTESTSDIR                Folder with the runTests tests         Default: tests
 
+Self-update (→ updating.txt):
+  DEBEESCRIPTS              Orchestrators updateDebee keeps        Values: ps1;sh;py
+                            (default: the ones in the folder)
+  DEBEEFEATURES             Optional parts, NAME:on|off;...        Values: AI, VERSIONTABLE, DOCS
+                            (default all on; VERSIONTABLE:off
+                            also stops prepareVersionTable)
+  DEBEEUPDATECHECK          false -> no daily update check line    Values: true, false
+  DEBEEUPDATEURL            Release source, URL or local folder    Default: GitHub releases
+
 LOCAL OVERRIDES PATTERN
 -----------------------
 Use .debee.env for settings that vary per developer:

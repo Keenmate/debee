@@ -1,0 +1,106 @@
+# Updating debee
+
+`updateDebee` updates debee itself in the project folder from its [GitHub releases](https://github.com/KeenMate/debee/releases).
+Run it from the folder with your `debee.env`, the one the scripts sit in:
+
+```powershell
+.\debee.ps1 -Operations updateDebee                     # the latest release
+.\debee.ps1 -Operations updateDebee -ToVersion 1.5.0    # a specific one (also older)
+```
+```bash
+./debee.sh -o updateDebee
+python debee.py -o updateDebee --to-version 1.5.0
+```
+
+It downloads `debee-X.Y.Z.zip`, checks its SHA-256, lists what it will change and asks before it changes anything:
+
+```
+debee 1.5.0 -> 1.6.0
+  update  debee.ps1
+  update  extract-db-objects.py
+  add     debee/docs/updating.md
+Type "yes" to update (anything else aborts): yes
+Updated debee to 1.6.0 (3 files)
+Release notes: debee/release-notes/1.6.0.md
+```
+
+`-y` / `--yes` (`-Yes`) skips the question. `updateDebee` runs on its own, not together with other operations,
+and the production confirmation (`DBPRODENVIRONMENT`) doesn't apply to it. `debee.sh` needs Python 3 for it.
+
+## What a release contains
+
+The zip has the layout of a project folder, so unpacking it by hand gives the same result:
+
+```
+debee.ps1  debee.sh  debee.py      the orchestrators, next to your migrations
+extract-db-objects.py              prepareVersionTable
+debee/
+  manifest.json                    every file of the release with its SHA-256
+  version_table_template.html      the HTML dashboard template
+  ai/                              context files for AI assistants
+  README.md  CHANGELOG.md  docs/  release-notes/X.Y.Z.md
+  examples/tests/                  example runTests tests
+```
+
+Everything except the scripts is in `debee/`, so it never overwrites a `README.md`, `ai/` or `tests/` of your own.
+
+## Choosing what to install
+
+| Variable | Values | Default |
+|----------|--------|---------|
+| `DEBEESCRIPTS` | `ps1;sh;py`, the orchestrators to keep in the folder | the ones already in the folder |
+| `DEBEEFEATURES` | `NAME:on` / `NAME:off` items separated by `;` | everything on |
+
+Features:
+
+| Feature | Files | Off also |
+|---------|-------|----------|
+| `AI` | `debee/ai/` | |
+| `VERSIONTABLE` | `extract-db-objects.py`, `debee/version_table_template.html` | `prepareVersionTable` stops with an error |
+| `DOCS` | `debee/README.md`, `debee/CHANGELOG.md`, `debee/docs/`, `debee/release-notes/`, `debee/examples/` | |
+
+```bash
+# debee.env: only the PowerShell script, no AI files, no version table
+DEBEESCRIPTS=ps1
+DEBEEFEATURES=AI:off;VERSIONTABLE:off
+```
+
+Names are not case-sensitive. An unknown script or feature stops `updateDebee` with an error.
+
+## Files you changed
+
+`debee/manifest.json` records what the last update installed. A file that differs from it was changed in the
+project, for example a customised `version_table_template.html`:
+
+- **Update:** `updateDebee` stops and lists the changed files. Run it again with `--force` (`-Force`) to
+  overwrite them; copies of everything it replaces or removes go to `.debee/backup/<installed version>/`.
+- **Removal** (a script dropped from `DEBEESCRIPTS`, a feature turned off, a file the new release no longer has):
+  only files that are unchanged are removed. A changed one is left in place and listed.
+- Files the manifest doesn't know (your own, or a debee older than 1.5.0 without a manifest) are never removed.
+  On the first update from such a version the debee files are replaced, with copies in `.debee/backup/`.
+
+`.debee/` ignores itself in git (it also holds the extractor's parse cache).
+
+## Update check
+
+At most once a day, a run prints one line when a newer release exists:
+
+```
+debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
+```
+
+It never installs anything, waits at most 2 seconds for GitHub and stays silent when it can't reach it. It is
+skipped with `-q` / `--silent`, when the `CI` environment variable is set, and with `DEBEEUPDATECHECK=false`
+in `debee.env`. The time of the last check is in `.debee/update-check.json`.
+
+## Release source
+
+`DEBEEUPDATEURL` points to another source: a URL with GitHub's release paths, or a local folder (a mirror, an
+offline network). Either has `latest/download/debee.json` and `download/vX.Y.Z/debee.json`, `debee-X.Y.Z.zip`;
+`.github/scripts/package-release.py` in the debee repository builds that structure.
+
+## Upgrading from 1.4.x or older
+
+Those versions have no `updateDebee`. Copy the scripts from the 1.5.0 zip once; from then on `updateDebee` works.
+If you unpacked an older zip into the project, its `ai/`, `postgresql/`, `release-notes/` and root `README.md` are
+not used by debee and can be deleted (check first that they are not your own).

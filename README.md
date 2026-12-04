@@ -82,6 +82,10 @@ debee/
 ## Releases
 
 Download `debee-<version>.zip` from [GitHub Releases](https://github.com/KeenMate/debee/releases).
+It has the layout of a project folder: the scripts in its root, everything else (docs, AI context files,
+the HTML dashboard template) in `debee/`, so it can be unpacked into a project without touching the
+project's own files. From 1.5.0 on, `debee.ps1 -Operations updateDebee` (`-o updateDebee`) updates an
+installed debee ([Updating](postgresql/docs/updating.md)).
 Each release has an upgrade guide in [`release-notes/`](release-notes/); the full history is in the
 [CHANGELOG](postgresql/CHANGELOG.md).
 

@@ -11,6 +11,7 @@ operations.txt           - All operations, fullService flow, migration naming, a
 testing.txt              - Test runner, flat files, suites, isolation, defaults, helper library, result detection
 version-table.txt        - prepareVersionTable, output formats, extract-db-objects.py, HTML dashboard
 cross-platform.txt       - Three implementations, CLI flags for ps1/sh/py, platform compatibility
+updating.txt             - updateDebee, release layout, DEBEESCRIPTS / DEBEEFEATURES, update check
 
 KEYWORD INDEX
 =============
@@ -247,6 +248,11 @@ DOCUMENTATION GENERATION
 - Output formats → version-table.txt
 - HTML dashboard → version-table.txt
 - Object tracking → version-table.txt
+
+UPDATING DEBEE
+- updateDebee, --to-version, --force → updating.txt
+- DEBEESCRIPTS, DEBEEFEATURES, DEBEEUPDATECHECK, DEBEEUPDATEURL → updating.txt, configuration.txt
+- Release zip layout, debee/manifest.json, .debee/backup → updating.txt
 
 CROSS-PLATFORM
 - Three implementations → cross-platform.txt

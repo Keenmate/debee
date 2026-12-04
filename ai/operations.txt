@@ -16,6 +16,7 @@ prepareVersionTable     Generates database object documentation (→ version-tab
 execSql                 Executes a SQL file, inline SQL, or opens interactive psql
 runTests                Runs test files and suites (→ testing.txt)
 fullService             Runs: recreate → restore → pre-update → update → post-update
+updateDebee             Updates debee itself in the project folder (→ updating.txt)
 
 RUNNING OPERATIONS
 ------------------

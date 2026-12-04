@@ -1,0 +1,54 @@
+UPDATING DEBEE
+==============
+
+updateDebee updates debee itself in the current (project) folder from its GitHub releases.
+
+  .\debee.ps1 -Operations updateDebee [-ToVersion 1.5.0] [-Force] [-Yes]
+  ./debee.sh -o updateDebee [--to-version 1.5.0] [--force] [-y]
+  python debee.py -o updateDebee [--to-version 1.5.0] [--force] [-y]
+
+Steps: read the release (latest or --to-version, older allowed), download debee-X.Y.Z.zip, check its
+SHA-256 and every file against debee/manifest.json, list the files it adds / updates / removes, ask
+'Type "yes"' (-y skips), replace the files, write debee/manifest.json. Runs on its own (not with
+other operations); DBPRODENVIRONMENT does not apply. debee.sh needs Python 3 for it.
+
+RELEASE LAYOUT (= project folder)
+---------------------------------
+debee.ps1 debee.sh debee.py extract-db-objects.py     project root, next to the migrations
+debee/manifest.json                                   files + SHA-256 + group
+debee/version_table_template.html
+debee/ai/  debee/docs/  debee/README.md  debee/CHANGELOG.md  debee/release-notes/  debee/examples/tests/
+
+SETTINGS (debee.env)
+--------------------
+DEBEESCRIPTS       ps1;sh;py - orchestrators to keep. Default: the ones in the folder (else the running one)
+DEBEEFEATURES      NAME:on|off;...  default all on, names case-insensitive
+                     AI            debee/ai/
+                     VERSIONTABLE  extract-db-objects.py, debee/version_table_template.html;
+                                   off also makes prepareVersionTable fail
+                     DOCS          debee/README.md, CHANGELOG.md, docs/, release-notes/, examples/
+DEBEEUPDATECHECK   false -> no daily check line
+DEBEEUPDATEURL     release source: URL with GitHub release paths or a local folder
+                   (latest/download/debee.json, download/vX/debee.json, download/vX/debee-X.zip)
+Unknown script / feature / NAME:value -> error, nothing changed.
+
+LOCAL CHANGES
+-------------
+debee/manifest.json = what the last update installed.
+  update of a file changed locally -> stop with the list; --force / -Force overwrites
+  copies of replaced / removed files -> .debee/backup/<installed version>/
+  removal (script dropped from DEBEESCRIPTS, feature off, file gone from the release): only unchanged
+    files; a changed one is "Left in place, changed locally"
+  files not in the manifest (user's own, pre-1.5.0 install) are never removed
+.debee/ ignores itself in git.
+
+UPDATE CHECK
+------------
+At most once a day (.debee/update-check.json), one line:
+  debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
+2 s timeout, silent on failure, never installs. Skipped with -q/--silent, CI set, DEBEEUPDATECHECK=false.
+
+FROM 1.4.x OR OLDER
+-------------------
+No updateDebee there: copy the scripts from the 1.5.0 zip once. Leftovers of an old zip unpacked into
+the project (ai/, postgresql/, release-notes/, root README.md) are not used by debee.

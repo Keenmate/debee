@@ -93,6 +93,17 @@ See [Operations → Production Confirmation](operations.md#production-confirmati
 
 See [Testing](testing.md).
 
+### Self-Update
+
+| Variable | Purpose | Example |
+|----------|---------|---------|
+| `DEBEESCRIPTS` | Orchestrators `updateDebee` keeps in the folder (default: the ones already there) | `ps1;py` |
+| `DEBEEFEATURES` | Optional parts, `NAME:on` / `NAME:off` (default all on): `AI`, `VERSIONTABLE` (off also stops `prepareVersionTable`), `DOCS` | `AI:on;VERSIONTABLE:off` |
+| `DEBEEUPDATECHECK` | `false` turns off the daily "debee X is available" line | `false` |
+| `DEBEEUPDATEURL` | Release source: a URL with GitHub's release paths or a local folder (default `https://github.com/KeenMate/debee/releases`) | `\\fileserver\debee-releases` |
+
+See [Updating](updating.md).
+
 ## Local Overrides Pattern
 
 Use `.debee.env` for settings that vary per developer (credentials, local paths):
@@ -153,6 +164,8 @@ project/
 ├── debee.env                    # Shared configuration
 ├── .debee.env                   # Local overrides (gitignored)
 ├── debee.staging.env            # Staging environment config
+├── debee/                       # debee's own files (manifest, dashboard template, docs), see Updating
+├── .debee/                      # Caches and update backups (ignores itself in git)
 │
 ├── scripts/
 │   └── recreate_database.sql    # Your recreation logic

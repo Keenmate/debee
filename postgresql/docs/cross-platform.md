@@ -53,6 +53,8 @@ All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) 
   [-TestVerbose]                # Show all test output including PASS lines
   [-Silent] [-q]                # Suppress orchestration messages
   [-Yes] [-y]                   # Skip the production confirmation prompt
+  [-ToVersion <string>]         # Release for updateDebee (default: the latest)
+  [-Force]                      # updateDebee: overwrite files changed locally
   [-Version] [-V]               # Print version and exit
   [-Help] [-h] [-?]             # Show help and exit
   [-Llm]                        # Print full CLI reference for LLM/AI assistants
@@ -85,6 +87,8 @@ All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) 
       --test-verbose          # Show all test output including PASS lines
   -q, --silent                # Suppress orchestration messages
   -y, --yes                   # Skip the production confirmation prompt
+      --to-version <version>  # Release for updateDebee (default: the latest)
+      --force                 # updateDebee: overwrite files changed locally
   -V, --version               # Print version and exit
   -h, --help                  # Show help message
       --llm                   # Print full CLI reference for LLM/AI assistants
@@ -115,6 +119,8 @@ python debee.py [options]
       --test-verbose          # Show all test output including PASS lines
   -q, --silent                # Suppress orchestration messages
   -y, --yes                   # Skip the production confirmation prompt
+      --to-version <version>  # Release for updateDebee (default: the latest)
+      --force                 # updateDebee: overwrite files changed locally
   -V, --version               # Print version and exit
       --no-color              # Disable colored output (for CI/CD)
       --llm                   # Print full CLI reference for LLM/AI assistants
@@ -160,6 +166,7 @@ All three implementations support the same set of operations:
 - `execSql`
 - `runTests`
 - `fullService`
+- `updateDebee` (on its own, see [Updating](updating.md))
 
 ## Implementation Differences
 

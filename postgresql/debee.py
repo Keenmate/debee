@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 import os
 import sys
@@ -47,6 +47,7 @@ class Operation(Enum):
     EXEC_SQL = "execSql"
     RUN_TESTS = "runTests"
     FULL_SERVICE = "fullService"
+    UPDATE_DEBEE = "updateDebee"
 
 @dataclass
 class TestManifest:
@@ -237,6 +238,328 @@ create function pg_temp.ctx_jsonb(_key text) returns jsonb language sql as $debe
 """
 
 
+# updateDebee and the daily update check, run in-process by run_updater().
+# Keep byte-identical with DEBEE_UPDATER_PY in debee.sh; debee.ps1 has the same steps natively.
+DEBEE_UPDATER_PY = r'''
+# debee updater: updateDebee and the update check (Python 3.7+, standard library only)
+# Keep byte-identical with DEBEE_UPDATER_PY in debee.py and debee.sh; debee.ps1 has the same steps.
+# Arguments: check CURRENT RUNNING COMMAND
+#            update CURRENT RUNNING COMMAND TO_VERSION YES FORCE FORCE_FLAG
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+DEFAULT_URL = "https://github.com/KeenMate/debee/releases"
+SCRIPT_FILES = {"ps1": "debee.ps1", "sh": "debee.sh", "py": "debee.py"}
+FEATURES = ("AI", "VERSIONTABLE", "DOCS")
+ON_VALUES = ("on", "true", "1", "yes")
+OFF_VALUES = ("off", "false", "0", "no")
+MANIFEST = "debee/manifest.json"
+STATE_DIR = Path(".debee")
+CHECK_FILE = STATE_DIR / "update-check.json"
+CHECK_INTERVAL = 24 * 60 * 60
+CHECK_TIMEOUT = 2
+DOWNLOAD_TIMEOUT = 60
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def paint(color, text):
+    return "\033[" + color + "m" + text + "\033[0m" if COLOR else text
+
+
+def print_error(message):
+    sys.stdout.flush()
+    print(paint("0;31", "Error: " + message), file=sys.stderr)
+
+
+def version_key(version):
+    core, _, suffix = version.partition("-")
+    try:
+        return tuple(int(part) for part in core.split(".")) + (0 if suffix else 1,)
+    except ValueError:
+        return (0,)
+
+
+def read_source(base, path, timeout):
+    """A file of the release source: GitHub (or another http server) or a local folder"""
+    if base.lower().startswith(("http://", "https://")):
+        request = urllib.request.Request(base.rstrip("/") + "/" + path, headers={"User-Agent": "debee"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    return (Path(base) / path).read_bytes()
+
+
+def release_info(base, version, timeout):
+    path = "download/v" + version + "/debee.json" if version else "latest/download/debee.json"
+    info = json.loads(read_source(base, path, timeout).decode("utf-8"))
+    if not isinstance(info, dict) or not all(info.get(key) for key in ("version", "zip", "sha256")):
+        raise ValueError(path + " is not a debee release description")
+    return info
+
+
+def split_list(value):
+    return [item.strip() for item in value.replace(",", ";").split(";") if item.strip()]
+
+
+def selected_scripts(running):
+    value = os.environ.get("DEBEESCRIPTS", "").strip()
+    if not value:
+        present = {group for group, name in SCRIPT_FILES.items() if Path(name).is_file()}
+        return present or {running}
+    scripts = set()
+    for item in split_list(value):
+        group = item.lower().lstrip(".")
+        if group not in SCRIPT_FILES:
+            raise ValueError("DEBEESCRIPTS: unknown script '" + item + "' (use ps1, sh, py)")
+        scripts.add(group)
+    return scripts
+
+
+def enabled_features():
+    features = set(FEATURES)
+    for item in split_list(os.environ.get("DEBEEFEATURES", "")):
+        written, _, state = item.partition(":")
+        name, state = written.strip().upper(), state.strip().lower()
+        if name not in FEATURES:
+            raise ValueError("DEBEEFEATURES: unknown feature '" + written.strip() + "' (use AI, VERSIONTABLE, DOCS)")
+        if state in ON_VALUES:
+            features.add(name)
+        elif state in OFF_VALUES:
+            features.discard(name)
+        else:
+            raise ValueError("DEBEEFEATURES: '" + item + "' must be NAME:on or NAME:off")
+    return features
+
+
+def sha256_of(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def read_manifest(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        return data.get("version", ""), data.get("files", {})
+    except (OSError, ValueError, AttributeError):
+        return "", {}
+
+
+def ensure_state_dir():
+    STATE_DIR.mkdir(exist_ok=True)
+    ignore = STATE_DIR / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")  # the folder ignores itself
+
+
+def check(current, command):
+    """At most once a day: one line when a newer release exists. Never fails the run."""
+    if os.environ.get("DEBEEUPDATECHECK", "").strip().lower() in OFF_VALUES or os.environ.get("CI"):
+        return 0
+    base = os.environ.get("DEBEEUPDATEURL", "").strip() or DEFAULT_URL
+    try:
+        state = json.loads(CHECK_FILE.read_text(encoding="utf-8"))
+        fresh = state.get("url") == base and 0 <= time.time() - float(state.get("checked", 0)) < CHECK_INTERVAL
+        latest = state.get("latest") or ""
+    except (OSError, ValueError, TypeError, AttributeError):
+        fresh, latest = False, ""
+    if not fresh:
+        try:
+            latest = release_info(base, None, CHECK_TIMEOUT)["version"]
+        except Exception:
+            latest = ""
+        try:
+            ensure_state_dir()
+            CHECK_FILE.write_text(json.dumps({"url": base, "checked": int(time.time()), "latest": latest}),
+                                  encoding="utf-8")
+        except OSError:
+            pass
+    if latest and version_key(latest) > version_key(current):
+        print(paint("1;33", "debee " + latest + " is available (you have " + current + "), update with: " + command))
+    return 0
+
+
+def extract_release(archive_bytes, folder):
+    archive_path = Path(folder) / "release.zip"
+    archive_path.write_bytes(archive_bytes)
+    root = Path(folder) / "release"
+    with zipfile.ZipFile(str(archive_path)) as archive:
+        for name in archive.namelist():
+            if name.startswith(("/", "\\")) or ".." in Path(name).parts or ":" in name:
+                raise ValueError("unsafe path in the release zip: " + name)
+        archive.extractall(str(root))
+    return root
+
+
+def plan_update(new_files, old_files, wanted):
+    """(actions [(verb, path)], conflicts, kept [(path, reason)])"""
+    actions, conflicts, kept = [], [], []
+    for path in sorted(wanted):
+        target = Path(path)
+        if not target.is_file():
+            actions.append(("add", path))
+            continue
+        current = sha256_of(target)
+        if current == new_files[path]["sha256"]:
+            continue
+        installed = old_files.get(path, {}).get("sha256")
+        if installed and current != installed:
+            conflicts.append(path)
+        actions.append(("update", path))
+    for path in sorted((set(old_files) | set(new_files)) - wanted):
+        target = Path(path)
+        if not target.is_file():
+            continue
+        installed = old_files.get(path, {}).get("sha256")
+        if not installed:
+            kept.append((path, "not installed by updateDebee"))
+        elif sha256_of(target) in (installed, new_files.get(path, {}).get("sha256")):
+            actions.append(("remove", path))
+        else:
+            kept.append((path, "changed locally"))
+    return actions, conflicts, kept
+
+
+def remove_empty_folders(path):
+    folder = Path(path).parent
+    while folder.parts and folder.parts[0] == "debee" and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
+def apply_update(actions, source_root, backup_dir):
+    for verb, path in actions:
+        target = Path(path)
+        if verb != "add" and target.is_file():
+            copy = backup_dir / path
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(target), str(copy))
+        if verb == "remove":
+            target.unlink()
+            remove_empty_folders(path)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(target.name + ".debee-new")
+        shutil.copyfile(str(source_root / path), str(staged))
+        if path.endswith(".sh"):
+            os.chmod(str(staged), 0o755)
+        os.replace(str(staged), str(target))  # a running debee.sh keeps reading the old file
+    Path(MANIFEST).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(str(source_root / MANIFEST), MANIFEST)
+
+
+def update(current, running, to_version, assume_yes, force, force_flag):
+    base = os.environ.get("DEBEEUPDATEURL", "").strip() or DEFAULT_URL
+    try:
+        scripts = selected_scripts(running)
+        features = enabled_features()
+    except ValueError as e:
+        print_error(str(e))
+        return 1
+    try:
+        info = release_info(base, to_version or None, DOWNLOAD_TIMEOUT)
+    except Exception as e:
+        print_error("cannot read the release from " + base + ": " + str(e))
+        return 1
+    version = info["version"]
+    if not to_version and version_key(version) < version_key(current):
+        print("debee " + current + " is newer than the latest release " + version + ", nothing to update")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="debee-update-") as folder:
+        try:
+            archive = read_source(base, "download/v" + version + "/" + info["zip"], DOWNLOAD_TIMEOUT)
+        except Exception as e:
+            print_error("cannot download " + info["zip"] + ": " + str(e))
+            return 1
+        if hashlib.sha256(archive).hexdigest() != info["sha256"].lower():
+            print_error(info["zip"] + ": SHA-256 does not match the release, nothing was changed")
+            return 1
+        try:
+            source_root = extract_release(archive, folder)
+            new_files = json.loads((source_root / MANIFEST).read_text(encoding="utf-8"))["files"]
+            for path, entry in new_files.items():
+                if sha256_of(source_root / path) != entry["sha256"]:
+                    raise ValueError(path + " does not match the release manifest")
+        except Exception as e:
+            print_error(info["zip"] + ": " + str(e))
+            return 1
+
+        installed_version, old_files = read_manifest(MANIFEST)
+        installed_version = installed_version or current
+        wanted = {path for path, entry in new_files.items() if entry.get("group") in scripts | features}
+        actions, conflicts, kept = plan_update(new_files, old_files, wanted)
+
+        if not actions:
+            if installed_version != version:
+                Path(MANIFEST).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(str(source_root / MANIFEST), MANIFEST)
+            print("debee " + version + " is installed, nothing to update")
+            for path, reason in kept:
+                print("Left in place, " + reason + ": " + path)
+            return 0
+
+        if installed_version != version:
+            print("debee " + installed_version + " -> " + version)
+        else:
+            print("debee " + version)
+        for verb, path in actions:
+            print("  " + verb.ljust(7) + " " + path)
+        for path, reason in kept:
+            print("Left in place, " + reason + ": " + path)
+        backup_dir = STATE_DIR / "backup" / installed_version
+        if conflicts and not force:
+            print_error("changed locally since the last update: " + ", ".join(conflicts)
+                        + ". Run again with " + force_flag + " to overwrite them (copies go to "
+                        + backup_dir.as_posix() + ")")
+            return 1
+
+        if not assume_yes:
+            try:
+                answer = input('Type "yes" to update (anything else aborts): ')
+            except EOFError:
+                answer = ""
+            if answer.strip().lower() != "yes":
+                print_error("Update aborted by user.")
+                return 1
+
+        try:
+            ensure_state_dir()
+            apply_update(actions, source_root, backup_dir)
+        except OSError as e:
+            print_error("update failed: " + str(e) + ". Copies of the replaced files are in "
+                        + backup_dir.as_posix())
+            return 1
+
+    count = str(len(actions)) + (" file" if len(actions) == 1 else " files")
+    print(paint("0;32", "Updated debee to " + version + " (" + count + ")"))
+    notes = Path("debee/release-notes/" + version + ".md")
+    if notes.is_file():
+        print("Release notes: " + notes.as_posix())
+    return 0
+
+
+def main(argv):
+    if len(argv) >= 4 and argv[0] == "check":
+        return check(argv[1], argv[3])
+    if len(argv) >= 8 and argv[0] == "update":
+        return update(argv[1], argv[2], argv[4], argv[5] == "1", argv[6] == "1", argv[7])
+    print_error("debee updater: unexpected arguments " + " ".join(argv))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+UPDATE_COMMAND_HINT = "python debee.py -o updateDebee"
+FEATURE_OFF_VALUES = ("off", "false", "0", "no")
+
+
 class DebeeOrchestrator:
     """PostgreSQL migration orchestrator"""
 
@@ -315,6 +638,35 @@ class DebeeOrchestrator:
         except Exception as e:
             self.print_error(f"Failed to read environment file: {e}")
             return False
+
+    def feature_enabled(self, name: str) -> bool:
+        """DEBEEFEATURES: NAME:on|off items separated by ; or , (the updater validates them)"""
+        enabled = True
+        for item in os.environ.get("DEBEEFEATURES", "").replace(",", ";").split(";"):
+            item_name, _, state = item.partition(":")
+            if item_name.strip().upper() == name:
+                enabled = state.strip().lower() not in FEATURE_OFF_VALUES
+        return enabled
+
+    @staticmethod
+    def run_updater(*args: str) -> int:
+        """Run DEBEE_UPDATER_PY with these arguments"""
+        namespace = {"__name__": "debee_updater"}
+        exec(compile(DEBEE_UPDATER_PY, "debee-updater", "exec"), namespace)
+        return namespace["main"](list(args))
+
+    def check_for_update(self) -> None:
+        """At most once a day: one line when a newer release exists (DEBEEUPDATECHECK=false turns it off)"""
+        try:
+            self.run_updater("check", __version__, "py", UPDATE_COMMAND_HINT)
+        except Exception:
+            pass
+
+    def update_debee(self) -> bool:
+        """updateDebee: install a release in the current folder"""
+        code = self.run_updater("update", __version__, "py", UPDATE_COMMAND_HINT, self.to_version or "",
+                                "1" if self.assume_yes else "0", "1" if self.force else "0", "--force")
+        return code == 0
 
     def set_current_database(self, database_name: str) -> None:
         """Set current database for PostgreSQL operations"""
@@ -566,6 +918,10 @@ class DebeeOrchestrator:
 
     def prepare_version_table(self) -> bool:
         """Prepare version table by extracting database objects and generating specified formats"""
+        if not self.feature_enabled("VERSIONTABLE"):
+            self.print_error("prepareVersionTable is turned off (DEBEEFEATURES=VERSIONTABLE:off)")
+            return False
+
         self.print_info("Preparing version table - extracting database objects")
 
         # Get configuration values
@@ -1371,6 +1727,10 @@ class DebeeOrchestrator:
             self.print_info("Performing run tests operation...")
             return self.run_tests(self.test_filter)
 
+        elif operation == Operation.UPDATE_DEBEE:
+            self.print_info("Performing update debee operation...")
+            return self.update_debee()
+
         elif operation == Operation.FULL_SERVICE:
             self.print_info("Performing full service operation...")
             operations = [
@@ -1392,8 +1752,15 @@ class DebeeOrchestrator:
             sql_file: Optional[str] = None,
             sql_command: Optional[str] = None,
             test_filter: str = "all",
-            test_verbose: bool = False) -> bool:
+            test_verbose: bool = False,
+            to_version: Optional[str] = None,
+            force: bool = False) -> bool:
         """Run orchestration with specified operations"""
+        self.to_version = to_version
+        self.force = force
+        if Operation.UPDATE_DEBEE in operations and len(operations) > 1:
+            self.print_error("updateDebee runs on its own, without other operations")
+            return False
         self.update_start_number = start_number
         self.update_end_number = end_number
         self.sql_file = sql_file
@@ -1440,9 +1807,13 @@ class DebeeOrchestrator:
         if "DBPGRESTOREFILE" not in self.env_vars:
             self.set_env_var("DBPGRESTOREFILE", "pg_restore")
 
-        # Production confirmation
-        if not self.confirm_production(operations):
-            return False
+        if Operation.UPDATE_DEBEE not in operations:
+            if not self.silent:
+                self.check_for_update()
+
+            # Production confirmation (updateDebee asks on its own)
+            if not self.confirm_production(operations):
+                return False
 
         # Execute operations
         for operation in operations:
@@ -1517,6 +1888,12 @@ OPERATIONS  (comma-separated; default: fullService)
                        A filter that matches nothing, or an unknown @group, exits 1.
   fullService          recreateDatabase + restoreDatabase + preUpdateScripts + updateDatabase +
                        postUpdateScripts, in sequence. Destructive - recreates and restores the DB.
+  updateDebee          Update debee itself in the current folder from its releases (the latest, or
+                       --to-version X): downloads the zip, checks its SHA-256, lists the files it adds /
+                       updates / removes and asks first (-y skips). Stops when a file was changed
+                       locally since the last update, unless --force (copies go to .debee/backup/).
+                       Installs the scripts in DEBEESCRIPTS and the features in DEBEEFEATURES.
+                       Runs on its own, without other operations.
 
 MIGRATION FILE NAMING
 
@@ -1540,6 +1917,8 @@ OPTIONS  (PowerShell / Bash + Python)
   -TestVerbose       / --test-verbose         Show all test output including PASS lines
   -Silent, -q        / -q, --silent           Suppress orchestration messages; errors + psql output remain
   -Yes, -y           / -y, --yes              Skip production confirmation (needed for automation when DBPRODENVIRONMENT=true)
+  -ToVersion         / --to-version           Release for updateDebee (default: the latest)
+  -Force             / --force                updateDebee: overwrite files changed locally
   -Version, -V       / -V, --version          Print version and exit
   -Help, -h          / -h, --help             Show short help
   -Llm               / --llm                  Print this reference document
@@ -1579,6 +1958,13 @@ ENVIRONMENT VARIABLES
     DBPRODENVIRONMENT     true -> require typed 'yes' confirmation before running (bypass with -Yes/-y)
   Tests:
     DBTESTSDIR            Folder with the runTests tests (default tests)
+  Self-update (updateDebee):
+    DEBEESCRIPTS          Scripts to install: ps1;sh;py (default: the ones in the folder)
+    DEBEEFEATURES         NAME:on|off;... (default all on): AI (debee/ai), VERSIONTABLE
+                          (extract-db-objects.py + template; off also stops prepareVersionTable),
+                          DOCS (debee/docs, README, CHANGELOG, release notes, example tests)
+    DEBEEUPDATECHECK      false -> no daily "debee X is available" line (also skipped with -q or CI set)
+    DEBEEUPDATEURL        Release source, URL or local folder (default https://github.com/KeenMate/debee/releases)
 
 PRODUCTION CONFIRMATION
 
@@ -1593,6 +1979,7 @@ EXAMPLES
   .\debee.ps1 -Operations execSql -Sql "SELECT version();" -Silent
   ./debee.sh      -o execSql --sql-file script.sql
   python debee.py -o runTests --test-filter connection
+  .\debee.ps1 -Operations updateDebee
 """
 
 
@@ -1616,6 +2003,7 @@ Examples:
     %(prog)s -o execSql --sql-file script.sql
     %(prog)s -o runTests
     %(prog)s -o runTests --test-filter connection
+    %(prog)s -o updateDebee
 
 Environment files:
     debee.ENV.env              Environment-specific configuration
@@ -1632,7 +2020,7 @@ Environment files:
                         help='Comma-separated operations to perform '
                              '(recreateDatabase, restoreDatabase, updateDatabase, '
                              'preUpdateScripts, postUpdateScripts, prepareVersionTable, '
-                             'execSql, runTests, fullService)')
+                             'execSql, runTests, fullService, updateDebee)')
     parser.add_argument('-s', '--start-number',
                         type=int,
                         default=-1,
@@ -1651,6 +2039,11 @@ Environment files:
     parser.add_argument('--test-verbose',
                         action='store_true',
                         help='Show all test output including PASS lines (default: silent, only failures shown)')
+    parser.add_argument('--to-version',
+                        help='Release to install with updateDebee (default: the latest)')
+    parser.add_argument('--force',
+                        action='store_true',
+                        help='updateDebee: overwrite files changed locally (copies go to .debee/backup/)')
     parser.add_argument('--no-color',
                         action='store_true',
                         help='Disable colored output')
@@ -1686,7 +2079,8 @@ Environment files:
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         print("Valid operations: recreateDatabase, restoreDatabase, updateDatabase, "
-              "preUpdateScripts, postUpdateScripts, prepareVersionTable, execSql, runTests, fullService")
+              "preUpdateScripts, postUpdateScripts, prepareVersionTable, execSql, runTests, fullService, "
+              "updateDebee")
         return 1
 
     # Create orchestrator and run
@@ -1696,7 +2090,8 @@ Environment files:
     if orchestrator.run(operations, args.start_number, args.end_number,
                         sql_file=args.sql_file, sql_command=args.sql,
                         test_filter=args.test_filter,
-                        test_verbose=args.test_verbose):
+                        test_verbose=args.test_verbose,
+                        to_version=args.to_version, force=args.force):
         return 0
     else:
         return 1

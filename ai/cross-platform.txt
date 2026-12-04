@@ -74,6 +74,8 @@ CLI REFERENCE — BASH (debee.sh)
       --test-verbose          # Show all test output including PASS lines
   -q, --silent                # Suppress orchestration messages
   -y, --yes                   # Skip the production confirmation prompt
+      --to-version <version>  # Release for updateDebee (default: the latest)
+      --force                 # updateDebee: overwrite files changed locally
   -V, --version               # Print version and exit
   -h, --help                  # Show help
       --llm                   # Print full CLI reference for LLM/AI assistants
@@ -137,6 +139,7 @@ prepareVersionTable
 execSql
 runTests
 fullService
+updateDebee (on its own; ps1: -ToVersion / -Force, sh/py: --to-version / --force)
 
 IMPLEMENTATION DIFFERENCES
 --------------------------

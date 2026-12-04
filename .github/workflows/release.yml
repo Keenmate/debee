@@ -32,19 +32,12 @@ jobs:
 
       - name: Package zip
         run: |
+          # The layout of a project folder: the scripts in the root, everything else in debee/,
+          # with debee/manifest.json for updateDebee. debee.json describes the release for it.
           VER="${GITHUB_REF_NAME#v}"
-          ZIP="debee-${VER}.zip"
-          NOTES=""
-          [ -f "release-notes/${VER}.md" ] && NOTES="release-notes/${VER}.md"
-          zip -r "${ZIP}" \
-            postgresql/debee.ps1 postgresql/debee.sh postgresql/debee.py \
-            postgresql/extract-db-objects.py \
-            postgresql/README.md postgresql/CHANGELOG.md postgresql/docs postgresql/tests \
-            debee/version_table_template.html \
-            ai README.md ${NOTES} \
-            -x '*/__pycache__/*' '*.pyc'
-          sha256sum "${ZIP}" > "${ZIP}.sha256"
-          unzip -l "${ZIP}"
+          python3 .github/scripts/package-release.py "${VER}" dist
+          cp "dist/download/v${VER}/debee-${VER}.zip" "dist/download/v${VER}/debee-${VER}.zip.sha256" \
+            "dist/download/v${VER}/debee.json" .
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -54,4 +47,5 @@ jobs:
           files: |
             debee-*.zip
             debee-*.zip.sha256
+            debee.json
           prerelease: ${{ contains(github.ref_name, '-') }}

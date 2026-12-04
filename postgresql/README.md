@@ -35,6 +35,7 @@ Debee **does** read configuration, execute your SQL scripts in order, call Postg
 - **Production safety** — mark an env file with `DBPRODENVIRONMENT=true` to require a typed `yes` before anything runs; bypass with `-y`/`--yes` in CI
 - **Silent mode** — `-q`/`--silent` suppresses orchestration chatter so `execSql` output pipes cleanly
 - **LLM reference** — `--llm` (`-Llm` in PowerShell) prints a single self-contained CLI reference for pasting into AI assistants
+- **Self-update** — `updateDebee` installs a new release in the project folder, with a checksum check, a list of changes and copies of what it replaces; `DEBEESCRIPTS` / `DEBEEFEATURES` choose what to keep
 
 ## Quick Start
 
@@ -90,4 +91,5 @@ python debee.py -o updateDatabase
 | [Testing](docs/testing.md) | Test runner, suites, isolation modes, shared setup, ordering |
 | [Version Table](docs/version-table.md) | Database object tracking, output formats, HTML dashboard |
 | [Cross-Platform](docs/cross-platform.md) | CLI reference for ps1/sh/py, platform guidance |
+| [Updating](docs/updating.md) | `updateDebee`, release layout, `DEBEESCRIPTS` / `DEBEEFEATURES`, update check |
 | [Changelog](CHANGELOG.md) | Version history and migration notes |
