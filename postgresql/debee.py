@@ -245,9 +245,12 @@ DEBEE_UPDATER_PY = r'''
 # Keep byte-identical with DEBEE_UPDATER_PY in debee.py and debee.sh; debee.ps1 has the same steps.
 # Arguments: check CURRENT RUNNING COMMAND
 #            update CURRENT RUNNING COMMAND TO_VERSION YES FORCE FORCE_FLAG
+#            run-update CURRENT RUNNING COMMAND TO_VERSION YES FORCE FORCE_FLAG SILENT
+# Exit codes of update: 0 done, 1 failed, 3 aborted by the user (the caller adds no error line)
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -267,6 +270,11 @@ CHECK_FILE = STATE_DIR / "update-check.json"
 CHECK_INTERVAL = 24 * 60 * 60
 CHECK_TIMEOUT = 2
 DOWNLOAD_TIMEOUT = 60
+FIRST_RELEASE = "1.5.0"
+VERSION_PATTERN = re.compile(r"^[0-9A-Za-z._-]+$")
+ZIP_PATTERN = re.compile(r"^debee-[0-9A-Za-z._-]+\.zip$")
+SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+EXIT_ABORTED = 3
 COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 
 
@@ -279,12 +287,25 @@ def print_error(message):
     print(paint("0;31", "Error: " + message), file=sys.stderr)
 
 
+def print_warning(message):
+    print(paint("1;33", "Warning: " + message))
+
+
 def version_key(version):
+    """Comparable key: 1.5 == 1.5.0, 1.5.0-rc1 < 1.5.0, anything unparsable is older than any version"""
     core, _, suffix = version.partition("-")
     try:
-        return tuple(int(part) for part in core.split(".")) + (0 if suffix else 1,)
+        parts = [int(part) for part in core.split(".")]
     except ValueError:
-        return (0,)
+        return (-1,)
+    parts += [0] * (3 - len(parts))
+    return tuple(parts) + (0 if suffix else 1,)
+
+
+def is_safe_path(path):
+    """A plain relative path inside the project folder"""
+    return (isinstance(path, str) and path != "" and not path.startswith(("/", "\\")) and ":" not in path
+            and ".." not in path.replace("\\", "/").split("/"))
 
 
 def read_source(base, path, timeout):
@@ -299,7 +320,9 @@ def read_source(base, path, timeout):
 def release_info(base, version, timeout):
     path = "download/v" + version + "/debee.json" if version else "latest/download/debee.json"
     info = json.loads(read_source(base, path, timeout).decode("utf-8"))
-    if not isinstance(info, dict) or not all(info.get(key) for key in ("version", "zip", "sha256")):
+    if (not isinstance(info, dict) or not all(isinstance(info.get(key), str) for key in ("version", "zip", "sha256"))
+            or not VERSION_PATTERN.match(info["version"]) or not ZIP_PATTERN.match(info["zip"])
+            or not SHA256_PATTERN.match(info["sha256"])):
         raise ValueError(path + " is not a debee release description")
     return info
 
@@ -339,13 +362,19 @@ def enabled_features():
 
 
 def sha256_of(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    """SHA-256 with CRLF read as LF, so a checkout with Windows line endings matches the release"""
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def read_manifest(path):
+    """(version, files) of the installed debee/manifest.json; entries with unsafe paths are ignored"""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return data.get("version", ""), data.get("files", {})
+        version, files = data.get("version", ""), data.get("files", {})
+        if not isinstance(version, str) or not isinstance(files, dict):
+            return "", {}
+        return version, {path: entry for path, entry in files.items()
+                         if is_safe_path(path) and isinstance(entry, dict)}
     except (OSError, ValueError, AttributeError):
         return "", {}
 
@@ -358,7 +387,7 @@ def ensure_state_dir():
 
 
 def check(current, command):
-    """At most once a day: one line when a newer release exists. Never fails the run."""
+    """At most once a day: one line on stderr when a newer release exists. Never fails the run."""
     if os.environ.get("DEBEEUPDATECHECK", "").strip().lower() in OFF_VALUES or os.environ.get("CI"):
         return 0
     base = os.environ.get("DEBEEUPDATEURL", "").strip() or DEFAULT_URL
@@ -379,8 +408,10 @@ def check(current, command):
                                   encoding="utf-8")
         except OSError:
             pass
-    if latest and version_key(latest) > version_key(current):
-        print(paint("1;33", "debee " + latest + " is available (you have " + current + "), update with: " + command))
+    if isinstance(latest, str) and latest and version_key(latest) > version_key(current):
+        sys.stdout.flush()
+        print(paint("1;33", "debee " + latest + " is available (you have " + current + "), update with: " + command),
+              file=sys.stderr)
     return 0
 
 
@@ -390,10 +421,30 @@ def extract_release(archive_bytes, folder):
     root = Path(folder) / "release"
     with zipfile.ZipFile(str(archive_path)) as archive:
         for name in archive.namelist():
-            if name.startswith(("/", "\\")) or ".." in Path(name).parts or ":" in name:
+            if not is_safe_path(name):
                 raise ValueError("unsafe path in the release zip: " + name)
         archive.extractall(str(root))
     return root
+
+
+def read_release_manifest(source_root):
+    """files of the release's debee/manifest.json, each checked against the extracted zip"""
+    manifest_path = source_root / MANIFEST
+    if not manifest_path.is_file():
+        raise ValueError("no " + MANIFEST)
+    try:
+        files = json.loads(manifest_path.read_text(encoding="utf-8")).get("files")
+    except (ValueError, AttributeError):
+        files = None
+    if not isinstance(files, dict) or not files:
+        raise ValueError("no files in " + MANIFEST)
+    for path, entry in files.items():
+        if not is_safe_path(path) or path == MANIFEST:
+            raise ValueError("unsafe path in " + MANIFEST + ": " + path)
+        source = source_root / path
+        if not isinstance(entry, dict) or not source.is_file() or sha256_of(source) != entry.get("sha256"):
+            raise ValueError(path + " does not match the release manifest")
+    return files
 
 
 def plan_update(new_files, old_files, wanted):
@@ -432,29 +483,62 @@ def remove_empty_folders(path):
         folder = folder.parent
 
 
+def staged_path(path):
+    return Path(path).with_name(Path(path).name + ".debee-new")
+
+
 def apply_update(actions, source_root, backup_dir):
-    for verb, path in actions:
-        target = Path(path)
-        if verb != "add" and target.is_file():
-            copy = backup_dir / path
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(target), str(copy))
-        if verb == "remove":
-            target.unlink()
-            remove_empty_folders(path)
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        staged = target.with_name(target.name + ".debee-new")
-        shutil.copyfile(str(source_root / path), str(staged))
-        if path.endswith(".sh"):
-            os.chmod(str(staged), 0o755)
-        os.replace(str(staged), str(target))  # a running debee.sh keeps reading the old file
-    Path(MANIFEST).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(str(source_root / MANIFEST), MANIFEST)
+    """Stage every new file and back up every replaced one, then swap them in; on an error undo what was done"""
+    steps = actions + [("update" if Path(MANIFEST).is_file() else "add", MANIFEST)]
+    try:
+        for verb, path in steps:
+            target = Path(path)
+            if verb != "add" and target.is_file():
+                copy = backup_dir / path
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(target), str(copy))
+            if verb != "remove":
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(str(source_root / path), str(staged_path(path)))
+                if path.endswith(".sh"):
+                    os.chmod(str(staged_path(path)), 0o755)
+    except OSError:
+        for verb, path in steps:
+            if verb != "remove" and staged_path(path).exists():
+                staged_path(path).unlink()
+        raise
+    done = []
+    try:
+        for verb, path in steps:
+            if verb == "remove":
+                Path(path).unlink()
+                remove_empty_folders(path)
+            else:
+                os.replace(str(staged_path(path)), path)  # a running debee.sh keeps reading the old file
+            done.append((verb, path))
+    except OSError as e:
+        try:
+            for verb, path in reversed(done):
+                if verb == "add":
+                    Path(path).unlink()
+                    remove_empty_folders(path)
+                else:
+                    Path(path).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(backup_dir / path), path)
+            for verb, path in steps:
+                if verb != "remove" and staged_path(path).exists():
+                    staged_path(path).unlink()
+        except OSError as undo_error:
+            raise OSError(str(e) + "; undoing it failed too (" + str(undo_error) + "), copies of the replaced files"
+                          + " are in " + backup_dir.as_posix())
+        raise OSError(str(e) + "; nothing was changed")
 
 
 def update(current, running, to_version, assume_yes, force, force_flag):
     base = os.environ.get("DEBEEUPDATEURL", "").strip() or DEFAULT_URL
+    to_version = to_version.strip()
+    if to_version[:1] in ("v", "V"):
+        to_version = to_version[1:]
     try:
         scripts = selected_scripts(running)
         features = enabled_features()
@@ -464,7 +548,11 @@ def update(current, running, to_version, assume_yes, force, force_flag):
     try:
         info = release_info(base, to_version or None, DOWNLOAD_TIMEOUT)
     except Exception as e:
-        print_error("cannot read the release from " + base + ": " + str(e))
+        if to_version:
+            print_error("cannot read the release " + to_version + " from " + base + ": " + str(e)
+                        + " (updateDebee installs releases from " + FIRST_RELEASE + " on)")
+        else:
+            print_error("cannot read the release from " + base + ": " + str(e))
         return 1
     version = info["version"]
     if not to_version and version_key(version) < version_key(current):
@@ -482,23 +570,28 @@ def update(current, running, to_version, assume_yes, force, force_flag):
             return 1
         try:
             source_root = extract_release(archive, folder)
-            new_files = json.loads((source_root / MANIFEST).read_text(encoding="utf-8"))["files"]
-            for path, entry in new_files.items():
-                if sha256_of(source_root / path) != entry["sha256"]:
-                    raise ValueError(path + " does not match the release manifest")
+            new_files = read_release_manifest(source_root)
         except Exception as e:
             print_error(info["zip"] + ": " + str(e))
             return 1
 
         installed_version, old_files = read_manifest(MANIFEST)
-        installed_version = installed_version or current
+        installed_version = installed_version if VERSION_PATTERN.match(installed_version) else current
         wanted = {path for path, entry in new_files.items() if entry.get("group") in scripts | features}
-        actions, conflicts, kept = plan_update(new_files, old_files, wanted)
+        try:
+            actions, conflicts, kept = plan_update(new_files, old_files, wanted)
+        except OSError as e:
+            print_error("cannot compare the files in this folder: " + str(e))
+            return 1
 
         if not actions:
             if installed_version != version:
-                Path(MANIFEST).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(str(source_root / MANIFEST), MANIFEST)
+                try:
+                    Path(MANIFEST).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(str(source_root / MANIFEST), MANIFEST)
+                except OSError as e:
+                    print_error("cannot write " + MANIFEST + ": " + str(e))
+                    return 1
             print("debee " + version + " is installed, nothing to update")
             for path, reason in kept:
                 print("Left in place, " + reason + ": " + path)
@@ -512,7 +605,9 @@ def update(current, running, to_version, assume_yes, force, force_flag):
             print("  " + verb.ljust(7) + " " + path)
         for path, reason in kept:
             print("Left in place, " + reason + ": " + path)
-        backup_dir = STATE_DIR / "backup" / installed_version
+        if ("remove", SCRIPT_FILES[running]) in actions:
+            print_warning(SCRIPT_FILES[running] + " removes itself (" + running + " is not in DEBEESCRIPTS)")
+        backup_dir = STATE_DIR / "backup" / (installed_version + "-" + time.strftime("%Y%m%d%H%M%S"))
         if conflicts and not force:
             print_error("changed locally since the last update: " + ", ".join(conflicts)
                         + ". Run again with " + force_flag + " to overwrite them (copies go to "
@@ -526,22 +621,36 @@ def update(current, running, to_version, assume_yes, force, force_flag):
                 answer = ""
             if answer.strip().lower() != "yes":
                 print_error("Update aborted by user.")
-                return 1
+                return EXIT_ABORTED
 
         try:
             ensure_state_dir()
             apply_update(actions, source_root, backup_dir)
         except OSError as e:
-            print_error("update failed: " + str(e) + ". Copies of the replaced files are in "
-                        + backup_dir.as_posix())
+            print_error("update failed: " + str(e))
             return 1
 
     count = str(len(actions)) + (" file" if len(actions) == 1 else " files")
     print(paint("0;32", "Updated debee to " + version + " (" + count + ")"))
+    if any(verb != "add" for verb, _ in actions):
+        print("Copies of the replaced files: " + backup_dir.as_posix())
     notes = Path("debee/release-notes/" + version + ".md")
     if notes.is_file():
         print("Release notes: " + notes.as_posix())
     return 0
+
+
+def run_update(current, running, to_version, assume_yes, force, force_flag, silent):
+    """updateDebee as the end of a debee run, with its closing lines and exit code. debee.sh execs into this:
+    bash keeps the script open while it runs, and Windows does not let anyone replace an open file."""
+    code = update(current, running, to_version, assume_yes, force, force_flag)
+    if code == 0:
+        if not silent:
+            print(paint("0;32", "All operations completed successfully!"))
+        return 0
+    if code != EXIT_ABORTED:
+        print_error("Operation failed: updateDebee")
+    return 1
 
 
 def main(argv):
@@ -549,6 +658,8 @@ def main(argv):
         return check(argv[1], argv[3])
     if len(argv) >= 8 and argv[0] == "update":
         return update(argv[1], argv[2], argv[4], argv[5] == "1", argv[6] == "1", argv[7])
+    if len(argv) >= 9 and argv[0] == "run-update":
+        return run_update(argv[1], argv[2], argv[4], argv[5] == "1", argv[6] == "1", argv[7], argv[8] == "1")
     print_error("debee updater: unexpected arguments " + " ".join(argv))
     return 2
 
@@ -557,6 +668,7 @@ if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 '''
 UPDATE_COMMAND_HINT = "python debee.py -o updateDebee"
+UPDATER_EXIT_ABORTED = 3
 FEATURE_OFF_VALUES = ("off", "false", "0", "no")
 
 
@@ -571,6 +683,7 @@ class DebeeOrchestrator:
         self.env_vars: Dict[str, str] = {}
         self.update_start_number = -1
         self.update_end_number = -1
+        self.aborted = False
 
     def print_error(self, message: str) -> None:
         """Print error message in red"""
@@ -666,6 +779,7 @@ class DebeeOrchestrator:
         """updateDebee: install a release in the current folder"""
         code = self.run_updater("update", __version__, "py", UPDATE_COMMAND_HINT, self.to_version or "",
                                 "1" if self.assume_yes else "0", "1" if self.force else "0", "--force")
+        self.aborted = code == UPDATER_EXIT_ABORTED
         return code == 0
 
     def set_current_database(self, database_name: str) -> None:
@@ -987,7 +1101,7 @@ class DebeeOrchestrator:
             return False
 
         generated_files = []
-        warnings_shown = False
+        warnings_shown = set()
 
         try:
             # Generate each requested format
@@ -1016,12 +1130,11 @@ class DebeeOrchestrator:
                     self.print_error(f"Failed to generate {fmt}: {result.stderr}")
                     return False
 
-                # Renames and directives the extractor could not follow; the same for every format
-                if not warnings_shown:
-                    warnings_shown = True
-                    for line in result.stderr.splitlines():
-                        if line.startswith("Warning: "):
-                            self.print_warning(line[len("Warning: "):])
+                # Renames and directives the extractor could not follow (mostly the same for every format)
+                for line in result.stderr.splitlines():
+                    if line.startswith("Warning: ") and line not in warnings_shown:
+                        warnings_shown.add(line)
+                        self.print_warning(line[len("Warning: "):])
 
                 if output_file.exists():
                     self.print_success(f"Successfully generated {output_file}")
@@ -1761,6 +1874,10 @@ class DebeeOrchestrator:
         if Operation.UPDATE_DEBEE in operations and len(operations) > 1:
             self.print_error("updateDebee runs on its own, without other operations")
             return False
+        if Operation.UPDATE_DEBEE not in operations:
+            for flag, value in (("--to-version", to_version), ("--force", force)):
+                if value:
+                    self.print_warning(f"{flag} only applies to updateDebee, ignored")
         self.update_start_number = start_number
         self.update_end_number = end_number
         self.sql_file = sql_file
@@ -1818,7 +1935,8 @@ class DebeeOrchestrator:
         # Execute operations
         for operation in operations:
             if not self.execute_operation(operation):
-                self.print_error(f"Operation failed: {operation.value}")
+                if not self.aborted:
+                    self.print_error(f"Operation failed: {operation.value}")
                 return False
 
         self.print_success("All operations completed successfully!")
@@ -2072,6 +2190,7 @@ Environment files:
     # Disable colors if requested
     if args.no_color:
         Colors.disable()
+        os.environ["NO_COLOR"] = "1"  # the updater paints its own output
 
     # Parse operations
     try:

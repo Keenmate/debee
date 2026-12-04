@@ -7,10 +7,13 @@ updateDebee updates debee itself in the current (project) folder from its GitHub
   ./debee.sh -o updateDebee [--to-version 1.5.0] [--force] [-y]
   python debee.py -o updateDebee [--to-version 1.5.0] [--force] [-y]
 
-Steps: read the release (latest or --to-version, older allowed), download debee-X.Y.Z.zip, check its
-SHA-256 and every file against debee/manifest.json, list the files it adds / updates / removes, ask
-'Type "yes"' (-y skips), replace the files, write debee/manifest.json. Runs on its own (not with
-other operations); DBPRODENVIRONMENT does not apply. debee.sh needs Python 3 for it.
+Steps: read the release (latest or --to-version X / vX, any release from 1.5.0 on, older allowed),
+download debee-X.Y.Z.zip, check its SHA-256 and every file against debee/manifest.json, list the files
+it adds / updates / removes, ask 'Type "yes"' (-y skips), stage the new files as *.debee-new, back up
+the old ones, swap them in, write debee/manifest.json. A failed swap puts the old files back. Runs on
+its own (not with other operations); DBPRODENVIRONMENT does not apply; --to-version / --force with
+other operations only warn. debee.sh needs Python 3 for it. The SHA-256 is an integrity check, not a
+signature.
 
 RELEASE LAYOUT (= project folder)
 ---------------------------------
@@ -36,7 +39,9 @@ LOCAL CHANGES
 -------------
 debee/manifest.json = what the last update installed.
   update of a file changed locally -> stop with the list; --force / -Force overwrites
-  copies of replaced / removed files -> .debee/backup/<installed version>/
+  copies of replaced / removed files -> .debee/backup/<installed version>-<yyyyMMddHHmmss>/
+  CRLF is read as LF when comparing (autocrlf checkouts are not "changed"); files install with LF
+  the running script in the remove list -> a warning, then it removes itself
   removal (script dropped from DEBEESCRIPTS, feature off, file gone from the release): only unchanged
     files; a changed one is "Left in place, changed locally"
   files not in the manifest (user's own, pre-1.5.0 install) are never removed
@@ -46,7 +51,8 @@ UPDATE CHECK
 ------------
 At most once a day (.debee/update-check.json), one line:
   debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
-2 s timeout, silent on failure, never installs. Skipped with -q/--silent, CI set, DEBEEUPDATECHECK=false.
+Printed on stderr. 2-second network timeout, silent on failure, never installs. Skipped with
+-q/--silent, CI set, DEBEEUPDATECHECK=false.
 
 FROM 1.4.x OR OLDER
 -------------------

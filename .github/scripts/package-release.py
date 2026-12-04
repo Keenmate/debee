@@ -13,6 +13,8 @@ Zip layout: the scripts in the root (next to the project's migrations), everythi
 debee/manifest.json lists every file with its SHA-256 and group: the script (ps1, sh, py) or the
 feature (AI, VERSIONTABLE, DOCS) it belongs to, so updateDebee installs only what DEBEESCRIPTS /
 DEBEEFEATURES select and can tell an unchanged file from one changed in the project.
+Files ship with LF line endings and are hashed that way; updateDebee reads CRLF as LF when it
+hashes, so a checkout with Windows line endings still counts as unchanged.
 """
 
 import argparse
@@ -61,11 +63,16 @@ def collect_files(version: str) -> list:
     return files
 
 
+def read_lf_bytes(path: Path) -> bytes:
+    """The file with CRLF as LF: what the zip ships and the manifest hashes"""
+    return path.read_bytes().replace(b'\r\n', b'\n')
+
+
 def build(version: str, label: str, out_dir: Path, latest: bool) -> Path:
     files = collect_files(version)
     manifest = {
         'version': label,
-        'files': {target: {'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'group': group}
+        'files': {target: {'sha256': hashlib.sha256(read_lf_bytes(source)).hexdigest(), 'group': group}
                   for source, target, group in files},
     }
     release_dir = out_dir / 'download' / f'v{label}'
@@ -77,7 +84,7 @@ def build(version: str, label: str, out_dir: Path, latest: bool) -> Path:
             info = zipfile.ZipInfo(target, date_time=(2020, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = (0o755 if target.endswith('.sh') else 0o644) << 16
-            archive.writestr(info, source.read_bytes())
+            archive.writestr(info, read_lf_bytes(source))
         info = zipfile.ZipInfo(MANIFEST_PATH, date_time=(2020, 1, 1, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
         archive.writestr(info, json.dumps(manifest, indent=2) + '\n')

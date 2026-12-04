@@ -5,7 +5,7 @@ Run it from the folder with your `debee.env`, the one the scripts sit in:
 
 ```powershell
 .\debee.ps1 -Operations updateDebee                     # the latest release
-.\debee.ps1 -Operations updateDebee -ToVersion 1.5.0    # a specific one (also older)
+.\debee.ps1 -Operations updateDebee -ToVersion 1.5.0    # a specific one, from 1.5.0 on (also an older one)
 ```
 ```bash
 ./debee.sh -o updateDebee
@@ -21,11 +21,16 @@ debee 1.5.0 -> 1.6.0
   add     debee/docs/updating.md
 Type "yes" to update (anything else aborts): yes
 Updated debee to 1.6.0 (3 files)
+Copies of the replaced files: .debee/backup/1.5.0-20261204153012
 Release notes: debee/release-notes/1.6.0.md
 ```
 
-`-y` / `--yes` (`-Yes`) skips the question. `updateDebee` runs on its own, not together with other operations,
-and the production confirmation (`DBPRODENVIRONMENT`) doesn't apply to it. `debee.sh` needs Python 3 for it.
+`-y` / `--yes` (`-Yes`) skips the question. The version may have a `v` (`v1.6.0`). `updateDebee` runs on its own,
+not together with other operations, and the production confirmation (`DBPRODENVIRONMENT`) doesn't apply to it;
+`--to-version` / `--force` given to another operation only print a warning. `debee.sh` needs Python 3 for it.
+
+The new files are written next to the old ones first (`*.debee-new`) and then swapped in. When a swap fails, the
+files already swapped are put back from the backup copies, so the folder stays on the old version.
 
 ## What a release contains
 
@@ -65,7 +70,9 @@ DEBEESCRIPTS=ps1
 DEBEEFEATURES=AI:off;VERSIONTABLE:off
 ```
 
-Names are not case-sensitive. An unknown script or feature stops `updateDebee` with an error.
+Names are not case-sensitive. An unknown script or feature stops `updateDebee` with an error. When the running
+script is one of the files to remove (`debee.sh -o updateDebee` with `DEBEESCRIPTS=ps1`), it says so in a warning
+and removes itself.
 
 ## Files you changed
 
@@ -73,7 +80,10 @@ Names are not case-sensitive. An unknown script or feature stops `updateDebee` w
 project, for example a customised `version_table_template.html`:
 
 - **Update:** `updateDebee` stops and lists the changed files. Run it again with `--force` (`-Force`) to
-  overwrite them; copies of everything it replaces or removes go to `.debee/backup/<installed version>/`.
+  overwrite them. Copies of everything an update replaces or removes go to
+  `.debee/backup/<installed version>-<yyyyMMddHHmmss>/`, a new folder for every update.
+- **Line endings** don't count as a change: files are compared with CRLF read as LF, so a checkout with
+  `core.autocrlf` matches the release. Files are installed with LF line endings.
 - **Removal** (a script dropped from `DEBEESCRIPTS`, a feature turned off, a file the new release no longer has):
   only files that are unchanged are removed. A changed one is left in place and listed.
 - Files the manifest doesn't know (your own, or a debee older than 1.5.0 without a manifest) are never removed.
@@ -89,15 +99,19 @@ At most once a day, a run prints one line when a newer release exists:
 debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
 ```
 
-It never installs anything, waits at most 2 seconds for GitHub and stays silent when it can't reach it. It is
-skipped with `-q` / `--silent`, when the `CI` environment variable is set, and with `DEBEEUPDATECHECK=false`
-in `debee.env`. The time of the last check is in `.debee/update-check.json`.
+The line goes to stderr, so it doesn't end up in captured output. The check never installs anything, has a
+2-second network timeout and stays silent when it can't reach the source. It is skipped with `-q` / `--silent`,
+when the `CI` environment variable is set, and with `DEBEEUPDATECHECK=false` in `debee.env`. The time of the
+last check is in `.debee/update-check.json`.
 
 ## Release source
 
 `DEBEEUPDATEURL` points to another source: a URL with GitHub's release paths, or a local folder (a mirror, an
 offline network). Either has `latest/download/debee.json` and `download/vX.Y.Z/debee.json`, `debee-X.Y.Z.zip`;
 `.github/scripts/package-release.py` in the debee repository builds that structure.
+
+The SHA-256 in `debee.json` shows that the zip arrived complete and is the one the source describes. It is not
+a signature: it comes from the same source as the zip, so use a source you trust.
 
 ## Upgrading from 1.4.x or older
 
