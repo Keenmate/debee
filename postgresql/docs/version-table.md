@@ -67,7 +67,7 @@ CREATE, CREATE OR REPLACE, ALTER (tables, views, materialized views, indexes), D
 - Every revision (change): file, start and end line, operation, source, its [version](#versions), and for routines the argument types
 - The objects it continues or replaces, and the ones that continue or replace it
 
-**Functions and procedures are tracked per overload.** Their argument types are normalized (names, defaults, typmods and function `OUT` arguments ignored; `int` / `int4` / `integer` and similar aliases unified), so dropping one overload doesn't hide the others: the definition in effect is the newest overload that still exists.
+**Functions and procedures are tracked per overload.** Their argument types are normalized (names, defaults, typmods and function `OUT` arguments ignored; `int` / `int4` / `integer`, `int[]` / `integer[]`, `timestamp` / `timestamp without time zone` and similar aliases unified), so dropping one overload doesn't hide the others: the definition in effect is the newest overload that still exists.
 
 ### Not tracked
 Types, domains, sequences, extensions, grants, `alter function` other than a rename, column renames (an ordinary ALTER of the table). Indexes and triggers dropped together with their table stay listed.
@@ -111,7 +111,7 @@ A **revision** is one change of one object; a **version** is a release of your d
 | `v9` | the last revision as of the end of version 9 |
 | `v1.1:keen_auth_permissions` | the same, for a version that exists in several components |
 
-Without `--from` / `--to`, `--diff` compares the definition in effect with the definition before it — for a function, the one before it **of the same overload**, across renames; a DROP before a re-create is skipped. When both points are the same revision (nothing changed between `v9` and `v12`), `--diff` says so instead of opening the tool.
+Without `--from` / `--to`, `--diff` compares the definition in effect with the definition before it — for a function, the one before it **of the same overload**, across renames; a DROP before a re-create is skipped. `--to` alone compares that point with the definition before it in the same way. When both points are the same revision (nothing changed between `v9` and `v12`), `--diff` says so instead of opening the tool.
 
 `@NNN` and `vX` follow the line of the definition in effect: for a function its overload (and the overloads it [continues](#renames-and-directives)), so a change to another overload doesn't count. When that line has nothing yet at the point, the latest revision of any overload is used, with a note.
 

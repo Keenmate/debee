@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `prepareVersionTable` shows the extractor's warnings from every format it generates, each once; until now only the first format's were shown, so a warning only the HTML output gives was lost. Only the extractor's stderr is read for them.
+- `extract-db-objects.py`: routine arguments are compared the way Postgres names their types, so `drop function f(integer[])` drops `f(int[])` (arrays), and `timestamp`, `time`, `float`, `char` / `bpchar` and `timetz` match their long names. Before, such a function stayed "in effect" after its DROP.
+- `extract-db-objects.py`: a `-- debee:` directive naming a procedure counts its OUT arguments (`-- debee:continues app.load(out int)`), as Postgres does for procedures; it found no such object before.
+- `extract-db-objects.py`: a directive at the end of a DO block, with no statement after it, gives the "has no statement after it" warning instead of being dropped silently.
+- `extract-db-objects.py --diff OBJECT --to P` without `--from` compares P with the definition before it in its line (same overload, a DROP skipped), like the default `--diff`; it took the revision before P in the list, which could be another overload or the DROP. A `--diff` with nothing before the definition in its line now says so instead of comparing an unrelated revision.
+- `extract-db-objects.py` finds migrations named `*.SQL` on Linux too, as the orchestrators run them.
 
 ### Packaging
 - **The release zip has the layout of a project folder**: the scripts and `extract-db-objects.py` in its root, everything else in `debee/` (`manifest.json`, `version_table_template.html`, `ai/`, `docs/`, `README.md`, `CHANGELOG.md`, `release-notes/`, `examples/tests/`). Until 1.4.0, `ai/`, `README.md` and `release-notes/` were in the zip root, so unpacking it into a project could overwrite the project's own files, and the scripts were in `postgresql/`.

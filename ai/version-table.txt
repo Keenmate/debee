@@ -55,7 +55,8 @@ PARSING RULES
   - Schema object: schema = its own name.
   - UTF-8 with or without BOM, fallback Latin-1.
   - Routines tracked per overload: argument types normalized (names, defaults, typmods,
-    function OUT args ignored; int/int4/integer etc. unified). "Definition in effect" =
+    function OUT args ignored; int/int4/integer, int[]/integer[], timestamp/timestamp
+    without time zone, float/double precision etc. unified). "Definition in effect" =
     newest overload that still exists.
   - Renames are read: RENAME TO / SET SCHEMA (table, view, matview, index, function,
     procedure, trigger), ALTER SCHEMA RENAME TO. See RENAMES AND DIRECTIVES.
@@ -82,7 +83,8 @@ Point P:
   vX, vX:component last revision as of the end of version X; the component only when X
                    exists in several components (default component: main)
 --diff default: definition in effect vs the definition before it (same overload for routines,
-across renames; a DROP before a re-create is skipped).
+across renames; a DROP before a re-create is skipped). --to P alone: P vs the definition
+before it, the same way.
 @NNN / vX follow the line of the definition in effect (its overload and the overloads it
 continues); when that line has nothing yet, the latest revision of any overload + a note.
 Both points the same revision: "No change: ..." and no diff.
@@ -112,7 +114,8 @@ later is the same object.
 
 Drop-and-create is described by directives: a "-- debee:" comment directly above the statement,
 or after it on its last line. Object = schema.name | name (file's schema) | schema.table.trigger,
-routines optionally with argument types: app.get_item(integer) (else the only/latest overload).
+routines optionally with argument types: app.get_item(integer) (else the only/latest overload);
+OUT arguments count for procedures (app.load(out int)), not for functions.
   continues OBJ[, ...]     on CREATE  same object, new name or signature: histories merge
   continued-by OBJ         on DROP    the same from the drop side (OBJ may exist or come later)
   replaces OBJ[, ...]      on CREATE  a different object took over (merge): linked, not merged
