@@ -3,7 +3,7 @@
 # Debee - PostgreSQL Migration Orchestrator (Bash Version)
 # Pure orchestration script - all database logic lives in external SQL files
 
-DEBEE_VERSION="1.3.0"
+DEBEE_VERSION="1.4.0"
 
 set -e  # Exit on error
 
@@ -1557,6 +1557,8 @@ OPERATIONS  (comma-separated; default: fullService)
   postUpdateScripts    Run the semicolon-separated SQL files in DBPOSTUPDATESCRIPTS (after update).
   prepareVersionTable  Extract DB objects via extract-db-objects.py and emit documentation in the
                        formats from DBVERSIONTABLEFORMATS (json;md;csv;html) to DBVERSIONTABLEOUTPUTFOLDER.
+                       Versions of one object: python extract-db-objects.py --list / --show / --diff
+                       <schema.name>; --diff opens DBDIFFTOOL or prints a unified diff.
   execSql              Run ad-hoc SQL: inline via --sql / -Sql, or a file via --sql-file / -SqlFile.
                        With neither, opens an interactive psql session against the target DB.
   runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and
@@ -1623,6 +1625,7 @@ ENVIRONMENT VARIABLES
     DBVERSIONTABLEFORMATS       Semicolon list: json;md;csv;html (default json;md)
     DBVERSIONTABLEOUTPUTFOLDER  Output directory (default .)
     DBVERSIONTABLEFILENAME      Base output filename (default db-objects)
+    DBDIFFTOOL                  Diff tool for --diff, placeholders {left} {right} {left_title} {right_title}
   Tooling / safety:
     DBPSQLFILE            psql binary/path (default psql)
     DBPGRESTOREFILE       pg_restore binary/path (default pg_restore)

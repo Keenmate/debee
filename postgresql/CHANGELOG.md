@@ -5,6 +5,32 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-04
+
+### Added
+- **Compare object versions** with `extract-db-objects.py`: `--list OBJECT` prints every version of a schema / table / view / index / function / procedure / trigger with its file, line range, operation and (routines) argument types; `--show OBJECT [--version P]` prints one version's SQL; `--diff OBJECT [--from P] [--to P]` compares two versions in the tool from the new `DBDIFFTOOL` setting (environment, `.debee.env` or `debee.env`; placeholders `{left}` `{right}` `{left_title}` `{right_title}`; WinMerge, VS Code, Meld, Beyond Compare, KDiff3 examples in the docs) or prints a unified diff. Versions are `N`, `-N` or `@NNN` (as of migration NNN). A table version that is an ALTER is shown with the statements back to its CREATE, so it reads as the table at that point. The default `--diff` compares the definition in effect with the version before it of the same overload. The index stores only pointers (file, start and end line); the SQL is cut from the files when shown.
+- **Parse cache** `.debee/objects-cache.json`: files are parsed again only when their SHA-256 changes (the folder ignores itself via its own `.gitignore`); `--no-cache` to bypass.
+- **Report fields**: `last_update_end_line`, `last_update_operation`, per update `end_line` and (routines) `signature`, `table_name` for triggers. New object type `materialized view`.
+
+### Changed
+- **`extract-db-objects.py` rewritten** around a statement tokenizer (and laid out by the new BlissFramework Python guidelines: constants, models, helpers, providers, management, I/O). It now understands comments, string literals, quoted identifiers, dollar-quoted bodies and psql backslash commands instead of matching single lines:
+  - code inside function and procedure bodies is no longer reported (a `create temp table` or `drop table` in a function body runs when the function is called, not during the migration); `DO` blocks are read, because they run during the migration;
+  - temporary tables and views are no longer reported;
+  - unqualified names go to the first schema of the file's `set search_path`;
+  - indexes are reported in their table's schema (were `public`), triggers with their table (same-named triggers on different tables were merged), a schema object in its own schema (was `public`);
+  - unquoted names are lower-cased (`Auth.User_Info` and `auth.user_info` were two objects).
+- **Run order**: `9N_*.sql` post-update scripts come after all `NNN_*.sql` migrations (were sorted between `090` and `099`).
+- **Ad-hoc files are reported by their path** relative to the project folder (were the bare file name).
+- **Markdown / HTML update lists are chronological** (oldest first, latest at the bottom), as the code comments always said; they were newest first.
+- **stdout carries only the report**; progress and summary go to stderr, so `extract-db-objects.py --format json > out.json` gives valid JSON. Unreadable files and unknown objects end with exit code 1.
+
+### Fixed
+- `alter table if exists x` / `alter table only x` reported tables named `if` / `only`.
+- A `create function` with the name on the next line, a file saved with a UTF-8 BOM (first statement), `create table "Quoted"` and the second name of `drop table a, b` were missed.
+- SQL inside `/* ... */` comments was reported as objects.
+- `--format csv` without `--output` crashed (`sys` was not imported).
+- `extract-db-objects.py` used `:=` and so needed Python 3.8, while the docs said 3.7; it runs on 3.7 again.
+
 ## [1.3.0] - 2026-12-04
 
 ### Added

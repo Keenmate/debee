@@ -51,6 +51,7 @@ Version Table:
   DBVERSIONTABLEFORMATS     Output formats (semicolon-sep)         Default: json;md
   DBVERSIONTABLEOUTPUTFOLDER  Output directory                     Default: .
   DBVERSIONTABLEFILENAME    Base filename (no extension)           Default: db-objects
+  DBDIFFTOOL                Diff tool for extract-db-objects.py --diff  Example: code --diff {left} {right}
 
 Safety:
   DBPRODENVIRONMENT         true -> require typed 'yes' before      Values: true, false

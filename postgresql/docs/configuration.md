@@ -75,6 +75,7 @@ Used by `restoreDatabase` (and `fullService`).
 | `DBVERSIONTABLEFORMATS` | Output formats (semicolon-separated); defaults to `json;md` | `html;json;md;csv` |
 | `DBVERSIONTABLEOUTPUTFOLDER` | Output directory; defaults to `.` | `docs/` |
 | `DBVERSIONTABLEFILENAME` | Base output filename (no extension); defaults to `db-objects` | `db-objects` |
+| `DBDIFFTOOL` | Diff tool for `extract-db-objects.py --diff`; placeholders `{left}` `{right}` `{left_title}` `{right_title}`. Unset: unified diff on stdout. Best in `.debee.env` ([Version Table](version-table.md#diff-tool)) | `code --diff {left} {right}` |
 
 ### Safety
 

@@ -39,12 +39,14 @@ CSV output → version-table.txt
 D
 -
 Database isolation → testing.txt
+Diff tool / comparing versions → version-table.txt
 DBADHOCDIRECTORY → configuration.txt, operations.txt, version-table.txt
 DBBACKUPFILE → configuration.txt, operations.txt
 DBBACKUPTYPE → configuration.txt, operations.txt
 DBCONNECTDB → configuration.txt
 DBCREATEONRESTORE → configuration.txt
 DBDESTDB → configuration.txt
+DBDIFFTOOL → configuration.txt, version-table.txt
 DBPGRESTOREFILE → configuration.txt
 DBPOSTUPDATESCRIPTS → configuration.txt, operations.txt
 DBPREUPDATESCRIPTS → configuration.txt, operations.txt
@@ -65,7 +67,7 @@ E
 Environment files → configuration.txt
 Environment overrides → configuration.txt
 execSql → operations.txt, cross-platform.txt
-extract-db-objects.py → version-table.txt
+extract-db-objects.py → version-table.txt (--list / --show / --diff, cache)
 
 F
 -
