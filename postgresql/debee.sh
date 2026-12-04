@@ -784,8 +784,8 @@ def check(current, command):
             latest = ""
         try:
             ensure_state_dir()
-            CHECK_FILE.write_text(json.dumps({"url": base, "checked": int(time.time()), "latest": latest}),
-                                  encoding="utf-8")
+            state = {"url": base, "checked": int(time.time()), "latest": latest}
+            CHECK_FILE.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")  # as debee.ps1 writes it
         except OSError:
             pass
     if isinstance(latest, str) and latest and version_key(latest) > version_key(current):
