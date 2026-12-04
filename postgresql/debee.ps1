@@ -27,7 +27,7 @@ param (
 	[switch]$Help
 )
 
-$DebeeVersion = "1.2.0"
+$DebeeVersion = "1.3.0"
 
 function Show-DebeeHelp {
 	Write-Host ""
@@ -64,7 +64,7 @@ function Show-DebeeHelp {
 	Write-Host "    -UpdateEndNumber <n>         Last migration file number (default: env DBUPDATEENDNUMBER)"
 	Write-Host "    -SqlFile <path>              SQL file to execute (execSql)"
 	Write-Host "    -Sql ""<query>""               SQL command to execute inline (execSql)"
-	Write-Host "    -TestFilter <pattern>        Filter test files by pattern (runTests, default: all)"
+	Write-Host "    -TestFilter <filter>         Test filter: terms, globs, @group, suite/file, !term (runTests, default: all)"
 	Write-Host "    -TestVerbose                 Show all test output including PASS lines"
 	Write-Host "    -Silent, -q                  Suppress orchestration messages (env load, banners, progress)"
 	Write-Host "    -Yes, -y                     Skip production confirmation (DBPRODENVIRONMENT=true bypass)"
@@ -123,6 +123,10 @@ OPERATIONS  (comma-separated; default: fullService)
   runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and
                        suite defaults from tests/tests.json; pg_temp assertion helpers are preloaded.
                        Filter with --test-filter; show PASS lines with --test-verbose.
+                       Filter syntax: comma-separated terms, each a name substring, a glob
+                       (test_popup_*), an exact name, @group (tests.json "groups"), suite/file
+                       (one suite file plus the suite's setup + cleanup) or !term to exclude.
+                       A filter that matches nothing, or an unknown @group, exits 1.
   fullService          recreateDatabase + restoreDatabase + preUpdateScripts + updateDatabase +
                        postUpdateScripts, in sequence. Destructive - recreates and restores the DB.
 
@@ -144,7 +148,7 @@ OPTIONS  (PowerShell / Bash + Python)
   -UpdateEndNumber   / -n, --end-number       Last migration number  (default: env DBUPDATEENDNUMBER, else all)
   -SqlFile           / --sql-file             SQL file to run (execSql)
   -Sql               / --sql                  Inline SQL to run (execSql)
-  -TestFilter        / --test-filter          Filter test files by pattern (runTests; default all)
+  -TestFilter        / --test-filter          Test filter: terms, globs, @group, suite/file, !term (default all)
   -TestVerbose       / --test-verbose         Show all test output including PASS lines
   -Silent, -q        / -q, --silent           Suppress orchestration messages; errors + psql output remain
   -Yes, -y           / -y, --yes              Skip production confirmation (needed for automation when DBPRODENVIRONMENT=true)
@@ -951,7 +955,7 @@ function Set-TestSettings {
 function Read-TestsConfig {
 	param([string]$TestsDir)
 
-	$config = @{ Order = @(); Defaults = $null }
+	$config = @{ Order = @(); Defaults = $null; Groups = @{} }
 	$testsJsonPath = Join-Path $TestsDir "tests.json"
 	if (-not (Test-Path $testsJsonPath -PathType Leaf)) {
 		return $config
@@ -972,7 +976,190 @@ function Read-TestsConfig {
 			Write-Warning "'defaults' in $testsJsonPath must be an object, ignoring"
 		}
 	}
+	if ($null -ne $data.groups) {
+		$groups = @{}
+		$valid = $data.groups -is [System.Management.Automation.PSCustomObject]
+		if ($valid) {
+			foreach ($property in $data.groups.PSObject.Properties) {
+				$value = $property.Value
+				if ($value -isnot [array] -or @($value | Where-Object { $_ -isnot [string] }).Count -gt 0) {
+					$valid = $false
+					break
+				}
+				$groups[$property.Name] = [string[]]@($value)
+			}
+		}
+		if ($valid) {
+			$config.Groups = $groups
+		}
+		else {
+			Write-Warning "'groups' in $testsJsonPath must map names to lists of strings, ignoring"
+		}
+	}
 	return $config
+}
+
+# Flatten filter terms into $Out: @group references expand inline (recursively), a leading ! negates.
+# Returns $false for an unknown or recursive group.
+function Expand-TestFilter {
+	param (
+		[string[]]$Terms,
+		[hashtable]$Groups,
+		[string[]]$Stack,
+		[System.Collections.Generic.List[object]]$Out
+	)
+	foreach ($raw in $Terms) {
+		$term = $raw.Trim()
+		if (-not $term) { continue }
+		$negated = $term.StartsWith("!")
+		if ($negated) {
+			$term = $term.Substring(1).Trim()
+		}
+		if ($term.StartsWith("@")) {
+			$name = $term.Substring(1)
+			if (-not $Groups.ContainsKey($name)) {
+				Write-Host "Error: Unknown test group: @$name" -ForegroundColor Red
+				return $false
+			}
+			if ($Stack -ccontains $name) {
+				$chain = (@($Stack) + $name | ForEach-Object { "@$_" }) -join " -> "
+				Write-Host "Error: Test group @$name includes itself: $chain" -ForegroundColor Red
+				return $false
+			}
+			$inner = New-Object System.Collections.Generic.List[object]
+			if (-not (Expand-TestFilter -Terms $Groups[$name] -Groups $Groups -Stack (@($Stack) + $name) -Out $inner)) {
+				return $false
+			}
+			# an outer ! flips the group's own entries
+			foreach ($entry in $inner) {
+				$Out.Add([pscustomobject]@{ Negated = ($entry.Negated -ne $negated); Term = $entry.Term; Origin = "@$name" })
+			}
+		}
+		else {
+			$Out.Add([pscustomobject]@{ Negated = $negated; Term = $term; Origin = $raw.Trim() })
+		}
+	}
+	return $true
+}
+
+# Glob (*, ?, [...]) against the whole name, case-sensitive; otherwise substring
+function Test-TestNameMatch {
+	param ([string]$Name, [string]$Pattern)
+	if ($Pattern.IndexOfAny([char[]]"*?[") -ge 0) {
+		return $Name -clike $Pattern
+	}
+	return $Name.Contains($Pattern)
+}
+
+# Items whose name matches; a pattern equal to a name selects only that item
+function Get-MatchingTestItems {
+	param ([object[]]$Items, [string]$Pattern, [string]$Kind)
+	$candidates = @($Items | Where-Object { -not $Kind -or $_.Type -eq $Kind })
+	$exact = @($candidates | Where-Object { $_.Name -ceq $Pattern })
+	if ($exact.Count -gt 0) {
+		return , $exact
+	}
+	$matching = @($candidates | Where-Object { Test-TestNameMatch -Name $_.Name -Pattern $Pattern })
+	return , $matching
+}
+
+# Names of the 001-899 test files of a suite
+function Get-SuiteTestFileNames {
+	param ([string]$SuiteDir)
+	$names = @()
+	foreach ($f in (Get-ChildItem -Path $SuiteDir -File | Sort-Object Name)) {
+		if ($f.Name -match '^(\d{3})_.*\.sql$') {
+			$prefix = [int]$matches[1]
+			if ($prefix -gt 0 -and $prefix -lt 900) { $names += $f.Name }
+		}
+	}
+	return , $names
+}
+
+# Apply -TestFilter. Comma-separated terms; each is a substring or glob of a test name, @group
+# (tests.json "groups"), suite/file to run single files of a suite, or !term to exclude.
+# Returns @{ Items; FilePatterns } or $null when nothing / an unknown group matched.
+function Select-TestItems {
+	param ([object[]]$Items, [string]$Filter, [hashtable]$Groups)
+
+	$terms = New-Object System.Collections.Generic.List[object]
+	if (-not (Expand-TestFilter -Terms ($Filter -split ",") -Groups $Groups -Stack @() -Out $terms)) {
+		return $null
+	}
+	$positives = @($terms | Where-Object { -not $_.Negated })
+	$negatives = @($terms | Where-Object { $_.Negated })
+
+	$whole = New-Object 'System.Collections.Generic.HashSet[string]'
+	$filePatterns = @{}
+	$unmatched = New-Object System.Collections.Generic.List[string]
+	if ($positives.Count -eq 0 -or @($positives | Where-Object { $_.Term -ceq "all" }).Count -gt 0) {
+		foreach ($item in $Items) { [void]$whole.Add($item.Name) }
+	}
+	foreach ($entry in $positives) {
+		$term = $entry.Term
+		if ($term -ceq "all") { continue }
+		$matched = $false
+		if ($term.Contains("/")) {
+			$slash = $term.IndexOf("/")
+			$suitePattern = $term.Substring(0, $slash)
+			$filePattern = $term.Substring($slash + 1)
+			$suites = Get-MatchingTestItems -Items $Items -Pattern $suitePattern -Kind "suite"
+			foreach ($suite in $suites) {
+				$fileNames = Get-SuiteTestFileNames -SuiteDir $suite.Path
+				if (@($fileNames | Where-Object { Test-TestNameMatch -Name $_ -Pattern $filePattern }).Count -gt 0) {
+					if (-not $filePatterns.ContainsKey($suite.Name)) {
+						$filePatterns[$suite.Name] = New-Object System.Collections.Generic.List[string]
+					}
+					$filePatterns[$suite.Name].Add($filePattern)
+					$matched = $true
+				}
+			}
+		}
+		else {
+			$hits = Get-MatchingTestItems -Items $Items -Pattern $term
+			foreach ($item in $hits) {
+				[void]$whole.Add($item.Name)
+				$matched = $true
+			}
+		}
+		if (-not $matched) {
+			if ($entry.Origin -ceq $term) { $unmatched.Add($term) } else { $unmatched.Add("$term (from $($entry.Origin))") }
+		}
+	}
+
+	$excluded = New-Object 'System.Collections.Generic.HashSet[string]'
+	foreach ($entry in $negatives) {
+		$term = $entry.Term
+		if ($term.Contains("/")) {
+			Write-Warning "Excluding single suite files is not supported, ignoring: !$term"
+			continue
+		}
+		$hits = Get-MatchingTestItems -Items $Items -Pattern $term
+		if (@($hits).Count -eq 0) {
+			if ($entry.Origin -ceq "!$term") { $unmatched.Add("!$term") } else { $unmatched.Add("!$term (from $($entry.Origin))") }
+		}
+		foreach ($hit in $hits) { [void]$excluded.Add($hit.Name) }
+	}
+
+	foreach ($term in $unmatched) {
+		Write-Warning "Test filter term matched nothing: $term"
+	}
+
+	$selected = @($Items | Where-Object {
+			($whole.Contains($_.Name) -or $filePatterns.ContainsKey($_.Name)) -and -not $excluded.Contains($_.Name)
+		})
+	if ($selected.Count -eq 0) {
+		Write-Host "Error: No test items found matching filter: $Filter" -ForegroundColor Red
+		return $null
+	}
+	# a suite selected as a whole runs all of its files
+	$suiteFilePatterns = @{}
+	foreach ($name in $filePatterns.Keys) {
+		if (-not $whole.Contains($name)) {
+			$suiteFilePatterns[$name] = [string[]]$filePatterns[$name].ToArray()
+		}
+	}
+	return @{ Items = $selected; FilePatterns = $suiteFilePatterns }
 }
 
 # Manifest with the tests.json defaults applied (used as-is for flat test files)
@@ -1304,6 +1491,8 @@ function Invoke-SuiteTest {
 		[Parameter(Mandatory)]
 		[string]$SuiteDir,
 		[object]$Defaults,
+		# run only matching 001-899 files (from suite/file filters)
+		[string[]]$FilePatterns,
 		[switch]$ShowDetail
 	)
 
@@ -1345,6 +1534,16 @@ function Invoke-SuiteTest {
 		elseif ($f.Name -ne "test.json") {
 			Write-Warning "Skipping non-matching file in suite: $($f.Name)"
 		}
+	}
+
+	# suite/file filter: setup (000) and cleanup (900+) still run, tests only when they match
+	if ($FilePatterns -and $FilePatterns.Count -gt 0) {
+		$mainFiles = @($mainFiles | Where-Object {
+				$leaf = Split-Path $_ -Leaf
+				@($FilePatterns | Where-Object { Test-TestNameMatch -Name $leaf -Pattern $_ }).Count -gt 0
+			})
+		$selectedNames = ($mainFiles | ForEach-Object { Split-Path $_ -Leaf }) -join ", "
+		Write-Info "  $(Split-Path $SuiteDir -Leaf): running only $selectedNames"
 	}
 
 	if ($manifest.Isolation -eq "transaction") {
@@ -1466,13 +1665,17 @@ function Run-Tests {
 		$testItems = $ordered
 	}
 
-	# Apply filter (substring match, like debee.py / debee.sh)
-	$selected = @($testItems | Where-Object { $Filter -eq "all" -or $_.Name.Contains($Filter) })
-
-	if ($selected.Count -eq 0) {
-		Write-Warning "No test items found matching filter: $Filter"
+	# Apply filter (terms, globs, @groups, suite/file, !exclusions)
+	if ($testItems.Count -eq 0) {
+		Write-Warning "No test items found in $testsDir"
 		return $false
 	}
+	$selection = Select-TestItems -Items $testItems.ToArray() -Filter $Filter -Groups $config.Groups
+	if ($null -eq $selection) {
+		return $false
+	}
+	$selected = @($selection.Items)
+	$suiteFilePatterns = $selection.FilePatterns
 
 	$fileCount = @($selected | Where-Object { $_.Type -eq "file" }).Count
 	$suiteCount = @($selected | Where-Object { $_.Type -eq "suite" }).Count
@@ -1487,7 +1690,9 @@ function Run-Tests {
 			$results.Add((Invoke-FlatTest -TestFile $item.Path -Manifest $flatManifest -ShowDetail:$ShowDetail))
 		}
 		else {
-			$results.Add((Invoke-SuiteTest -SuiteDir $item.Path -Defaults $config.Defaults -ShowDetail:$ShowDetail))
+			$patterns = $null
+			if ($suiteFilePatterns.ContainsKey($item.Name)) { $patterns = $suiteFilePatterns[$item.Name] }
+			$results.Add((Invoke-SuiteTest -SuiteDir $item.Path -Defaults $config.Defaults -FilePatterns $patterns -ShowDetail:$ShowDetail))
 		}
 	}
 

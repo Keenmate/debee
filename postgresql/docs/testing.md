@@ -271,14 +271,37 @@ Files:  0 passed, 1 failed
 
 ## Test Filtering
 
-Use `--test-filter` to run a subset of tests by name:
+Use `--test-filter` (`-TestFilter` in PowerShell) to run a subset of tests. The filter is a comma-separated list of terms, matched against flat file names (`test_x.sql`) and suite folder names (`test_x`):
+
+| Term | Selects |
+|------|---------|
+| `popup` | every test whose name contains `popup` |
+| `test_popup_*` | glob (`*`, `?`, `[...]`), matched against the whole name, case-sensitive |
+| `test_personal_document` | a term equal to a test's name selects only that test (not `test_personal_document_access`) |
+| `@popups` | a group from `tests.json` |
+| `test_popup_children/003` | only the matching file(s) of that suite; the suite's setup (shared setup + `000_*`) and cleanup (`900+`) still run. Both sides accept substrings and globs. |
+| `!personal` | excludes matching tests (with only exclusions, everything else runs) |
+| `all` | everything (the default) |
 
 ```bash
-# Run only tests matching "connectivity"
-./debee.sh -o runTests --test-filter connectivity
-
-# Run only tests matching "connection"
-python debee.py -o runTests --test-filter connection
+./debee.sh -o runTests --test-filter popup,api_keys
+python debee.py -o runTests --test-filter "@documents,!personal"
+.\debee.ps1 -Operations runTests -TestFilter test_popup_children/003
 ```
 
-The filter matches against test file/directory names.
+Groups are defined in `tests/tests.json`. Their entries are terms too, so they can use globs, other groups and exclusions:
+
+```json
+{
+  "groups": {
+    "popups": ["test_popup_*"],
+    "documents": ["test_document_*", "test_delete_category", "test_recheck_document_states"],
+    "everything_but_popups": ["all", "!@popups"]
+  }
+}
+```
+
+- The selected tests run in the normal order (`tests.json` `order`, then alphabetical), not in filter order.
+- A term that matches nothing prints `Test filter term matched nothing: <term>`.
+- If the whole filter matches nothing, or names an unknown group or a group that includes itself, `runTests` fails with exit code 1, so a stale filter in a Makefile or CI job does not pass silently.
+- Excluding a single suite file (`!suite/file`) is not supported and is ignored with a warning.

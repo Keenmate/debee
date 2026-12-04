@@ -133,9 +133,21 @@ OUTPUT MODES
 ------------
 Default SILENT: summary + FAIL/ERROR lines only. --test-verbose / -TestVerbose: everything.
 
-TEST FILTERING
---------------
---test-filter / -TestFilter matches test file/directory names (substring). Default "all".
+TEST FILTERING (1.3.0)
+----------------------
+--test-filter / -TestFilter: comma-separated terms, matched against flat file names (test_x.sql)
+and suite folder names (test_x). Default "all".
+  popup                     substring
+  test_popup_*              glob (* ? [...]), whole name, case-sensitive
+  test_personal_document    a term equal to a name selects only that item
+  @popups                   group from tests.json "groups" (entries are terms: globs, @groups, !)
+  test_popup_children/003   only matching 001-899 files of that suite; setup (shared + 000) and
+                            cleanup (900+) still run
+  !personal                 exclude; only exclusions = everything else
+tests.json: { "groups": { "popups": ["test_popup_*"], "all_but_popups": ["all", "!@popups"] } }
+Selected items keep the normal order. Term matching nothing -> warning
+"Test filter term matched nothing: <term>". Whole filter matching nothing, unknown @group, or a
+group including itself -> error, runTests exits 1. !suite/file is not supported (warning).
 
 INTERNAL FUNCTIONS
 ------------------

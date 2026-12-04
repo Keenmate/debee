@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 import os
 import sys
@@ -13,6 +13,7 @@ import subprocess
 import re
 import json
 import tempfile
+import fnmatch
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass, field
@@ -746,22 +747,131 @@ class DebeeOrchestrator:
         if unknown:
             self.print_warning(f"Unknown key(s) in {source}: {', '.join(sorted(unknown))}")
 
-    def _read_tests_config(self, tests_dir: Path) -> Tuple[List[str], dict]:
-        """Read tests.json: (order, defaults)"""
+    def _read_tests_config(self, tests_dir: Path) -> Tuple[List[str], dict, dict]:
+        """Read tests.json: (order, defaults, groups)"""
         tests_json = tests_dir / "tests.json"
         if not tests_json.is_file():
-            return [], {}
+            return [], {}, {}
         try:
             with open(tests_json, "r", encoding="utf-8") as f:
                 config = json.load(f)
         except (json.JSONDecodeError, OSError) as e:
             self.print_warning(f"Failed to read {tests_json}: {e}")
-            return [], {}
+            return [], {}, {}
         defaults = config.get("defaults", {})
         if not isinstance(defaults, dict):
             self.print_warning(f"'defaults' in {tests_json} must be an object, ignoring")
             defaults = {}
-        return config.get("order", []), defaults
+        groups = config.get("groups", {})
+        if not isinstance(groups, dict) or \
+                not all(isinstance(v, list) and all(isinstance(t, str) for t in v) for v in groups.values()):
+            self.print_warning(f"'groups' in {tests_json} must map names to lists of strings, ignoring")
+            groups = {}
+        return config.get("order", []), defaults, groups
+
+    def _expand_test_filter(self, terms: List[str], groups: dict, stack: List[str]) -> Optional[List[Tuple[bool, str, str]]]:
+        """Flatten filter terms: @group references expand inline (recursively), a leading ! negates.
+        Returns [(negated, term, origin)] or None for an unknown or recursive group."""
+        expanded = []
+        for raw in terms:
+            term = raw.strip()
+            if not term:
+                continue
+            negated = term.startswith("!")
+            if negated:
+                term = term[1:].strip()
+            if term.startswith("@"):
+                name = term[1:]
+                if name not in groups:
+                    self.print_error(f"Unknown test group: @{name}")
+                    return None
+                if name in stack:
+                    self.print_error(f"Test group @{name} includes itself: {' -> '.join('@' + g for g in stack + [name])}")
+                    return None
+                inner = self._expand_test_filter(groups[name], groups, stack + [name])
+                if inner is None:
+                    return None
+                # an outer ! flips the group's own entries
+                expanded += [(neg != negated, t, f"@{name}") for neg, t, _ in inner]
+            else:
+                expanded.append((negated, term, term))
+        return expanded
+
+    @staticmethod
+    def _test_name_matches(name: str, pattern: str) -> bool:
+        """Glob (*, ?, [...]) against the whole name, otherwise substring"""
+        if any(c in pattern for c in "*?["):
+            return fnmatch.fnmatchcase(name, pattern)
+        return pattern in name
+
+    def _match_test_items(self, test_items: list, pattern: str, kind: Optional[str] = None) -> List[Path]:
+        """Items whose name matches; a pattern equal to a name selects only that item"""
+        candidates = [p for k, p in test_items if kind is None or k == kind]
+        exact = [p for p in candidates if p.name == pattern]
+        return exact or [p for p in candidates if self._test_name_matches(p.name, pattern)]
+
+    @staticmethod
+    def _suite_test_files(suite_dir: Path) -> List[str]:
+        """Names of the 001-899 test files of a suite"""
+        names = []
+        for f in sorted(suite_dir.iterdir()):
+            match = SUITE_FILE_PATTERN.match(f.name)
+            if f.is_file() and match and 0 < int(match.group(1)) < 900:
+                names.append(f.name)
+        return names
+
+    def _select_test_items(self, test_items: list, test_filter: str, groups: dict):
+        """Apply --test-filter. Comma-separated terms; each is a substring or glob of a test name,
+        @group (tests.json "groups"), suite/file to run single files of a suite, or !term to exclude.
+        Returns (items, {suite name: [file patterns]}) or None when nothing / an unknown group matched."""
+        terms = self._expand_test_filter(test_filter.split(","), groups, [])
+        if terms is None:
+            return None
+        positives = [(t, o) for neg, t, o in terms if not neg]
+        negatives = [(t, o) for neg, t, o in terms if neg]
+
+        whole = set()      # item names selected as a whole
+        file_patterns: Dict[str, List[str]] = {}
+        unmatched = []
+        if not positives or any(t == "all" for t, _ in positives):
+            whole = {p.name for _, p in test_items}
+        for term, origin in positives:
+            if term == "all":
+                continue
+            matched = False
+            if "/" in term:
+                suite_pattern, file_pattern = term.split("/", 1)
+                for path in self._match_test_items(test_items, suite_pattern, kind="suite"):
+                    if any(self._test_name_matches(f, file_pattern) for f in self._suite_test_files(path)):
+                        file_patterns.setdefault(path.name, []).append(file_pattern)
+                        matched = True
+            else:
+                for path in self._match_test_items(test_items, term):
+                    whole.add(path.name)
+                    matched = True
+            if not matched:
+                unmatched.append(term if origin == term else f"{term} (from {origin})")
+
+        excluded = set()
+        for term, origin in negatives:
+            if "/" in term:
+                self.print_warning(f"Excluding single suite files is not supported, ignoring: !{term}")
+                continue
+            hits = {p.name for p in self._match_test_items(test_items, term)}
+            if not hits:
+                unmatched.append(f"!{term}" if origin == term else f"!{term} (from {origin})")
+            excluded |= hits
+
+        for term in unmatched:
+            self.print_warning(f"Test filter term matched nothing: {term}")
+
+        selected = [(k, p) for k, p in test_items
+                    if (p.name in whole or p.name in file_patterns) and p.name not in excluded]
+        if not selected:
+            self.print_error(f"No test items found matching filter: {test_filter}")
+            return None
+        # a suite selected as a whole runs all of its files
+        return selected, {name: pats for name, pats in file_patterns.items() if name not in whole}
 
     def _default_manifest(self, defaults: dict) -> TestManifest:
         """Manifest with the tests.json defaults applied (used as-is for flat test files)"""
@@ -977,8 +1087,9 @@ class DebeeOrchestrator:
                     self.print_info(f"  -- {f.name} (cleanup) --")
                 self.print_warning(f"Cleanup file {f.name} had issues (non-fatal)")
 
-    def _invoke_suite_test(self, suite_dir: Path, defaults: dict) -> TestResult:
-        """Run a folder-based test suite"""
+    def _invoke_suite_test(self, suite_dir: Path, defaults: dict,
+                           file_patterns: Optional[List[str]] = None) -> TestResult:
+        """Run a folder-based test suite (file_patterns: run only matching 001-899 files, from suite/file filters)"""
         verbose = getattr(self, 'test_verbose', False)
         manifest = self._read_test_manifest(suite_dir, defaults)
         tests_dir = self._tests_dir()
@@ -1014,6 +1125,11 @@ class DebeeOrchestrator:
                     main_files.append(f)
             elif f.name != "test.json":
                 self.print_warning(f"Skipping non-matching file in suite: {f.name}")
+
+        # suite/file filter: setup (000) and cleanup (900+) still run, tests only when they match
+        if file_patterns:
+            main_files = [f for f in main_files if any(self._test_name_matches(f.name, p) for p in file_patterns)]
+            self.print_info(f"  {suite_dir.name}: running only {', '.join(f.name for f in main_files)}")
 
         if manifest.isolation == "transaction":
             result = self._invoke_suite_transaction(manifest, shared_setup + setup_files, main_files, verbose)
@@ -1087,7 +1203,7 @@ class DebeeOrchestrator:
                 test_items.append(("suite", item))
 
         # Global ordering and defaults from tests.json
-        order_list, defaults = self._read_tests_config(tests_dir)
+        order_list, defaults, groups = self._read_tests_config(tests_dir)
         if order_list:
             ordered = []
             remaining = list(test_items)
@@ -1099,13 +1215,14 @@ class DebeeOrchestrator:
                         break
             test_items = ordered + remaining
 
-        # Apply filter
-        if test_filter != "all":
-            test_items = [(t, p) for t, p in test_items if test_filter in p.name]
-
+        # Apply filter (terms, globs, @groups, suite/file, !exclusions)
         if not test_items:
-            self.print_warning(f"No test items found matching filter: {test_filter}")
+            self.print_warning(f"No test items found in {tests_dir}")
             return False
+        selection = self._select_test_items(test_items, test_filter, groups)
+        if selection is None:
+            return False
+        test_items, file_patterns = selection
 
         file_count = sum(1 for t, _ in test_items if t == "file")
         suite_count = sum(1 for t, _ in test_items if t == "suite")
@@ -1119,7 +1236,7 @@ class DebeeOrchestrator:
             if item_type == "file":
                 results.append(self._invoke_flat_test(item_path, flat_manifest))
             else:
-                results.append(self._invoke_suite_test(item_path, defaults))
+                results.append(self._invoke_suite_test(item_path, defaults, file_patterns.get(item_path.name)))
 
         # Summary
         total_pass = sum(r.pass_count for r in results)
@@ -1381,6 +1498,10 @@ OPERATIONS  (comma-separated; default: fullService)
   runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and
                        suite defaults from tests/tests.json; pg_temp assertion helpers are preloaded.
                        Filter with --test-filter; show PASS lines with --test-verbose.
+                       Filter syntax: comma-separated terms, each a name substring, a glob
+                       (test_popup_*), an exact name, @group (tests.json "groups"), suite/file
+                       (one suite file plus the suite's setup + cleanup) or !term to exclude.
+                       A filter that matches nothing, or an unknown @group, exits 1.
   fullService          recreateDatabase + restoreDatabase + preUpdateScripts + updateDatabase +
                        postUpdateScripts, in sequence. Destructive - recreates and restores the DB.
 
@@ -1402,7 +1523,7 @@ OPTIONS  (PowerShell / Bash + Python)
   -UpdateEndNumber   / -n, --end-number       Last migration number  (default: env DBUPDATEENDNUMBER, else all)
   -SqlFile           / --sql-file             SQL file to run (execSql)
   -Sql               / --sql                  Inline SQL to run (execSql)
-  -TestFilter        / --test-filter          Filter test files by pattern (runTests; default all)
+  -TestFilter        / --test-filter          Test filter: terms, globs, @group, suite/file, !term (default all)
   -TestVerbose       / --test-verbose         Show all test output including PASS lines
   -Silent, -q        / -q, --silent           Suppress orchestration messages; errors + psql output remain
   -Yes, -y           / -y, --yes              Skip production confirmation (needed for automation when DBPRODENVIRONMENT=true)
@@ -1512,7 +1633,7 @@ Environment files:
                         help='SQL command to execute inline (for execSql operation)')
     parser.add_argument('--test-filter',
                         default='all',
-                        help='Filter test files by pattern (for runTests operation, default: all)')
+                        help="Test filter for runTests: comma-separated name substrings, globs, exact names, @group, suite/file, !exclude (default: all)")
     parser.add_argument('--test-verbose',
                         action='store_true',
                         help='Show all test output including PASS lines (default: silent, only failures shown)')

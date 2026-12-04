@@ -5,6 +5,16 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-03
+
+### Added
+- **Test filter syntax** for `--test-filter` / `-TestFilter`: comma-separated terms, each a name substring, a glob (`test_popup_*`, whole name, case-sensitive), an exact name (selects only that test, so `test_personal_document` no longer also picks `test_personal_document_access`), `@group`, `suite/file` (only the matching test files of a suite; its shared setup, `000_*` setup and `900+` cleanup still run), or `!term` to exclude. Only exclusions = everything else.
+- **Test groups** in `tests/tests.json`: `"groups": { "popups": ["test_popup_*"], ... }`. Entries are terms themselves, so groups can nest (`@other`), use globs and exclusions (`["all", "!@popups"]`). Unknown groups and groups that include themselves are errors.
+
+### Changed
+- **A filter that matches nothing fails `runTests`** (error, exit code 1) instead of a warning, so stale filters in Makefiles or CI jobs are noticed. A single term that matches nothing while others do prints `Test filter term matched nothing: <term>`.
+- **debee.ps1 no longer treats the filter as a regular expression** (it did until 1.1.x, unlike debee.py / debee.sh); use comma lists, globs or groups instead of `a|b`.
+
 ## [1.2.0] - 2026-12-03
 
 ### Added

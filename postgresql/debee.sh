@@ -3,7 +3,7 @@
 # Debee - PostgreSQL Migration Orchestrator (Bash Version)
 # Pure orchestration script - all database logic lives in external SQL files
 
-DEBEE_VERSION="1.2.0"
+DEBEE_VERSION="1.3.0"
 
 set -e  # Exit on error
 
@@ -16,6 +16,8 @@ SQL_FILE=""
 SQL_COMMAND=""
 TEST_FILTER="all"
 TEST_VERBOSE=false
+# runTests suite/file filters: suite name -> newline-separated file patterns
+declare -A _FILE_PATTERNS=()
 SILENT=false
 ASSUME_YES=false
 
@@ -682,6 +684,107 @@ def apply(data, source):
     unknown = set(data) - MANIFEST_KEYS
     if unknown:
         warn("Unknown key(s) in %s: %s" % (source, ", ".join(sorted(unknown))))
+if mode == "select":
+    import fnmatch
+    path = os.path.join(tests_dir, "tests.json").replace(os.sep, "/")
+    groups = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                groups = json.load(f).get("groups", {})
+        except (ValueError, OSError):
+            groups = {}
+        if not isinstance(groups, dict) or \
+                not all(isinstance(v, list) and all(isinstance(t, str) for t in v) for v in groups.values()):
+            warn("\x27groups\x27 in %s must map names to lists of strings, ignoring" % path)
+            groups = {}
+    test_filter = sys.argv[3]
+    items = [a.split(":", 1) for a in sys.argv[4:]]
+    def err(msg):
+        print("E\t" + msg)
+    def expand(terms, stack):
+        out = []
+        for raw in terms:
+            term = raw.strip()
+            if not term:
+                continue
+            negated = term.startswith("!")
+            if negated:
+                term = term[1:].strip()
+            if term.startswith("@"):
+                name = term[1:]
+                if name not in groups:
+                    err("Unknown test group: @%s" % name)
+                    return None
+                if name in stack:
+                    err("Test group @%s includes itself: %s" % (name, " -> ".join("@" + g for g in stack + [name])))
+                    return None
+                inner = expand(groups[name], stack + [name])
+                if inner is None:
+                    return None
+                out += [(neg != negated, t, "@" + name) for neg, t, _ in inner]
+            else:
+                out.append((negated, term, term))
+        return out
+    def matches(name, pattern):
+        if any(c in pattern for c in "*?["):
+            return fnmatch.fnmatchcase(name, pattern)
+        return pattern in name
+    def match_items(pattern, kind=None):
+        candidates = [n for k, n in items if kind is None or k == kind]
+        exact = [n for n in candidates if n == pattern]
+        return exact or [n for n in candidates if matches(n, pattern)]
+    suite_file = re.compile(r"^(\d{3})_.*\.sql$", re.IGNORECASE)
+    def suite_files(name):
+        d = os.path.join(tests_dir, name)
+        return [f for f in sorted(os.listdir(d)) if os.path.isfile(os.path.join(d, f))
+                and suite_file.match(f) and 0 < int(f[:3]) < 900]
+    terms = expand(test_filter.split(","), [])
+    if terms is None:
+        sys.exit(0)
+    positives = [(t, o) for neg, t, o in terms if not neg]
+    negatives = [(t, o) for neg, t, o in terms if neg]
+    whole = set()
+    file_patterns = {}
+    unmatched = []
+    if not positives or any(t == "all" for t, _ in positives):
+        whole = {n for _, n in items}
+    for term, origin in positives:
+        if term == "all":
+            continue
+        matched = False
+        if "/" in term:
+            suite_pattern, file_pattern = term.split("/", 1)
+            for n in match_items(suite_pattern, "suite"):
+                if any(matches(f, file_pattern) for f in suite_files(n)):
+                    file_patterns.setdefault(n, []).append(file_pattern)
+                    matched = True
+        else:
+            for n in match_items(term):
+                whole.add(n)
+                matched = True
+        if not matched:
+            unmatched.append(term if origin == term else "%s (from %s)" % (term, origin))
+    excluded = set()
+    for term, origin in negatives:
+        if "/" in term:
+            warn("Excluding single suite files is not supported, ignoring: !%s" % term)
+            continue
+        hits = set(match_items(term))
+        if not hits:
+            unmatched.append("!" + term if origin == term else "!%s (from %s)" % (term, origin))
+        excluded |= hits
+    for term in unmatched:
+        warn("Test filter term matched nothing: " + term)
+    selected = [n for _, n in items if (n in whole or n in file_patterns) and n not in excluded]
+    if not selected:
+        err("No test items found matching filter: " + test_filter)
+    for n in selected:
+        print("S\t" + n)
+        if n not in whole:
+            for p in file_patterns[n]:
+                print("F\t%s\t%s" % (n, p))
+    sys.exit(0)
 if mode == "order":
     order, _ = read_config(True)
     for name in order:
@@ -1011,6 +1114,16 @@ run_cleanup_files() {
 }
 
 # Run a folder-based test suite; sets _SUITE_PASSED and _SUITE_* counters
+# Glob (*, ?, [...]) against the whole name, otherwise substring (case-sensitive)
+test_name_matches() {
+    local name="$1" pattern="$2"
+    if [[ "$pattern" == *[\*\?\[]* ]]; then
+        [[ "$name" == $pattern ]]
+    else
+        [[ "$name" == *"$pattern"* ]]
+    fi
+}
+
 invoke_suite_test() {
     local suite_dir="$1"
     local tests_dir
@@ -1057,6 +1170,29 @@ invoke_suite_test() {
             print_warning "Skipping non-matching file in suite: $fname"
         fi
     done
+
+    # suite/file filter: setup (000) and cleanup (900+) still run, tests only when they match
+    local patterns="${_FILE_PATTERNS[$(basename "$suite_dir")]}"
+    if [[ -n "$patterns" ]]; then
+        local kept=() pat keep joined=""
+        for f in "${main_files[@]}"; do
+            fname=$(basename "$f")
+            keep=false
+            while IFS= read -r pat; do
+                [[ -z "$pat" ]] && continue
+                if test_name_matches "$fname" "$pat"; then
+                    keep=true
+                    break
+                fi
+            done <<< "$patterns"
+            if [[ "$keep" == true ]]; then
+                kept+=("$f")
+                joined+="${joined:+, }$fname"
+            fi
+        done
+        main_files=("${kept[@]}")
+        print_info "  $(basename "$suite_dir"): running only $joined"
+    fi
 
     local main_failed=false
     if [[ "$_M_ISOLATION" == "transaction" ]]; then
@@ -1195,23 +1331,46 @@ run_tests() {
         print_warning "Failed to read $tests_dir/tests.json: $order_data"
     fi
 
-    # Apply filter
-    if [[ "$filter" != "all" ]]; then
-        local filtered_types=() filtered_paths=()
-        for i in "${!item_paths[@]}"; do
-            if [[ "$(basename "${item_paths[$i]}")" == *"$filter"* ]]; then
-                filtered_types+=("${item_types[$i]}")
-                filtered_paths+=("${item_paths[$i]}")
-            fi
-        done
-        item_types=("${filtered_types[@]}")
-        item_paths=("${filtered_paths[@]}")
-    fi
-
+    # Apply filter (terms, globs, @groups, suite/file, !exclusions)
     if [[ ${#item_types[@]} -eq 0 ]]; then
-        print_warning "No test items found matching filter: $filter"
+        print_warning "No test items found in $tests_dir"
         return 1
     fi
+    local select_args=() select_data line rest sel_name sel_ok=true
+    for i in "${!item_paths[@]}"; do
+        select_args+=("${item_types[$i]}:$(basename "${item_paths[$i]}")")
+    done
+    if ! select_data=$(PYTHONIOENCODING=utf-8 "$(_debee_python)" -c "$_DEBEE_TESTS_JSON_PY" select "$tests_dir" "$filter" "${select_args[@]}" 2>&1); then
+        print_error "Failed to apply test filter: $select_data"
+        return 1
+    fi
+    select_data="${select_data//$'\r'/}"
+    _FILE_PATTERNS=()
+    local -A selected_set=()
+    while IFS= read -r line; do
+        case "$line" in
+            W$'\t'*) print_warning "${line#W$'\t'}" ;;
+            E$'\t'*) print_error "${line#E$'\t'}"; sel_ok=false ;;
+            S$'\t'*) selected_set["${line#S$'\t'}"]=1 ;;
+            F$'\t'*)
+                rest="${line#F$'\t'}"
+                sel_name="${rest%%$'\t'*}"
+                _FILE_PATTERNS["$sel_name"]+="${rest#*$'\t'}"$'\n'
+                ;;
+        esac
+    done <<< "$select_data"
+    if [[ "$sel_ok" == false ]]; then
+        return 1
+    fi
+    local selected_types=() selected_paths=()
+    for i in "${!item_paths[@]}"; do
+        if [[ -n "${selected_set[$(basename "${item_paths[$i]}")]}" ]]; then
+            selected_types+=("${item_types[$i]}")
+            selected_paths+=("${item_paths[$i]}")
+        fi
+    done
+    item_types=("${selected_types[@]}")
+    item_paths=("${selected_paths[@]}")
 
     local file_count=0
     local suite_count=0
@@ -1331,7 +1490,8 @@ Options:
     -n, --end-number NUM       Ending migration file number (default: -1 for all)
     --sql-file FILE            SQL file to execute (for execSql operation)
     --sql "QUERY"              SQL command to execute inline (for execSql operation)
-    --test-filter PATTERN      Filter test files by pattern (for runTests operation, default: all)
+    --test-filter FILTER       Test filter for runTests: comma-separated name substrings, globs,
+                               exact names, @group, suite/file, !exclude (default: all)
     --test-verbose             Show all test output including PASS lines (default: silent, only failures shown)
     -q, --silent               Suppress orchestration messages (env loading, operation banners,
                                final success). Warnings, errors, and psql output remain visible.
@@ -1402,6 +1562,10 @@ OPERATIONS  (comma-separated; default: fullService)
   runTests             Run SQL test files / suites from the tests/ folder (DBTESTSDIR). Ordering and
                        suite defaults from tests/tests.json; pg_temp assertion helpers are preloaded.
                        Filter with --test-filter; show PASS lines with --test-verbose.
+                       Filter syntax: comma-separated terms, each a name substring, a glob
+                       (test_popup_*), an exact name, @group (tests.json "groups"), suite/file
+                       (one suite file plus the suite's setup + cleanup) or !term to exclude.
+                       A filter that matches nothing, or an unknown @group, exits 1.
   fullService          recreateDatabase + restoreDatabase + preUpdateScripts + updateDatabase +
                        postUpdateScripts, in sequence. Destructive - recreates and restores the DB.
 
@@ -1423,7 +1587,7 @@ OPTIONS  (PowerShell / Bash + Python)
   -UpdateEndNumber   / -n, --end-number       Last migration number  (default: env DBUPDATEENDNUMBER, else all)
   -SqlFile           / --sql-file             SQL file to run (execSql)
   -Sql               / --sql                  Inline SQL to run (execSql)
-  -TestFilter        / --test-filter          Filter test files by pattern (runTests; default all)
+  -TestFilter        / --test-filter          Test filter: terms, globs, @group, suite/file, !term (default all)
   -TestVerbose       / --test-verbose         Show all test output including PASS lines
   -Silent, -q        / -q, --silent           Suppress orchestration messages; errors + psql output remain
   -Yes, -y           / -y, --yes              Skip production confirmation (needed for automation when DBPRODENVIRONMENT=true)
