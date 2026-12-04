@@ -631,6 +631,7 @@ class DebeeOrchestrator:
             return False
 
         generated_files = []
+        warnings_shown = False
 
         try:
             # Generate each requested format
@@ -649,6 +650,8 @@ class DebeeOrchestrator:
                     [python_cmd, str(extract_script), "--format", fmt, "--output", str(output_file)],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     cwd=Path.cwd(),
                     env=os.environ
                 )
@@ -656,6 +659,13 @@ class DebeeOrchestrator:
                 if result.returncode != 0:
                     self.print_error(f"Failed to generate {fmt}: {result.stderr}")
                     return False
+
+                # Renames and directives the extractor could not follow; the same for every format
+                if not warnings_shown:
+                    warnings_shown = True
+                    for line in result.stderr.splitlines():
+                        if line.startswith("Warning: "):
+                            self.print_warning(line[len("Warning: "):])
 
                 if output_file.exists():
                     self.print_success(f"Successfully generated {output_file}")

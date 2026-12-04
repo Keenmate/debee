@@ -650,6 +650,7 @@ function Prepare-VersionTable {
 	$pythonCmd = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
 
 	$generatedFiles = @()
+	$warningsShown = $false
 
 	try {
 		# Generate each requested format
@@ -664,6 +665,16 @@ function Prepare-VersionTable {
 			if ($LASTEXITCODE -ne 0) {
 				Set-Failed "Failed to generate $fmt`: $result"
 				return
+			}
+
+			# Renames and directives the extractor could not follow; the same for every format
+			if (-not $warningsShown) {
+				$warningsShown = $true
+				foreach ($outputLine in @($result)) {
+					if ("$outputLine".StartsWith("Warning: ")) {
+						Write-Host "$outputLine" -ForegroundColor Yellow
+					}
+				}
 			}
 
 			if (Test-Path $outputFile) {

@@ -408,6 +408,7 @@ prepare_version_table() {
     fi
 
     local generated_files=()
+    local warnings_shown=false
 
     # Generate each requested format
     for fmt in "${formats[@]}"; do
@@ -425,6 +426,15 @@ prepare_version_table() {
         if ! output=$($python_cmd "extract-db-objects.py" --format "$fmt" --output "$output_file" 2>&1); then
             print_error "Failed to generate $fmt: $output"
             return 1
+        fi
+
+        # Renames and directives the extractor could not follow; the same for every format
+        if [[ "$warnings_shown" == false ]]; then
+            warnings_shown=true
+            local output_line
+            while IFS= read -r output_line; do
+                [[ "$output_line" == "Warning: "* ]] && print_warning "${output_line#Warning: }"
+            done <<< "$output"
         fi
 
         if [[ -f "$output_file" ]]; then

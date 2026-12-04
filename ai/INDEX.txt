@@ -47,6 +47,7 @@ DBCONNECTDB → configuration.txt
 DBCREATEONRESTORE → configuration.txt
 DBDESTDB → configuration.txt
 DBDIFFTOOL → configuration.txt, version-table.txt
+debee: directives (continues, continued-by, replaces, replaced-by, ignore) → version-table.txt
 DBPGRESTOREFILE → configuration.txt
 DBPOSTUPDATESCRIPTS → configuration.txt, operations.txt
 DBPREUPDATESCRIPTS → configuration.txt, operations.txt
@@ -212,6 +213,10 @@ A: → version-table.txt
 
 Q: How do I compare a function between two versions / migrations?
 A: → version-table.txt (extract-db-objects.py --diff OBJECT --from v9 --to v23)
+
+Q: I dropped a function and created it under a new name; how do I keep its history?
+A: → version-table.txt (-- debee:continued-by new_name on the DROP, or -- debee:continues
+   old_name on the CREATE; ALTER ... RENAME TO needs nothing)
 
 FEATURES BY CATEGORY
 ====================

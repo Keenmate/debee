@@ -8,6 +8,15 @@ procedure or trigger with its file and line range. An object's changes are its r
 start_version_update / stop_version_update mark the versions (releases) of the database; a version
 may span several files, and every revision made inside one belongs to it.
 
+An object keeps its history across renames: ALTER ... RENAME TO / SET SCHEMA (and ALTER SCHEMA ...
+RENAME TO) continue it under the new name, triggers and indexes follow their table. Drop-and-create
+is linked by directives in a comment above the statement (or after it, on its last line):
+  -- debee:continues app.create_document(text)      on a CREATE: the same object, new name or signature
+  -- debee:continued-by app.create_personal_document  on a DROP: the same link from the other side
+  -- debee:replaces app.document_tag, app.document_category   a different object took over (linked only)
+  -- debee:replaced-by app.create_entity             on a DROP: the same from the other side
+  -- debee:ignore                                    leave the statement out of the history
+
   python extract-db-objects.py --format json --output db-objects.json   # report: json, csv, markdown, html
   python extract-db-objects.py --list auth.get_user                     # revisions of one object
   python extract-db-objects.py --show auth.get_user --at 2              # SQL of one revision (default: latest)
@@ -48,7 +57,7 @@ from typing import Dict, List, Optional, Tuple
 
 # --- Constants -------------------------------------------------------------
 
-PARSER_VERSION = 2  # bump when parsing changes: invalidates every cached file
+PARSER_VERSION = 3  # bump when parsing changes: invalidates every cached file
 
 MIGRATION_FILE_PATTERN = re.compile(r'^(\d{3})_.*\.sql$', re.IGNORECASE)
 POST_UPDATE_FILE_PATTERN = re.compile(r'^9(\d)_.*\.sql$', re.IGNORECASE)
@@ -60,7 +69,7 @@ ENV_FILE_NAMES = ('.debee.env', 'debee.env')  # the first file that sets a varia
 
 CACHE_DIRECTORY = Path('.debee')
 CACHE_FILE_NAME = 'objects-cache.json'
-TEMPLATE_PATH = Path('debee') / 'revision_table_template.html'
+TEMPLATE_PATH = Path('debee') / 'version_table_template.html'
 DIFF_TEMP_DIRECTORY_NAME = 'debee-diff'
 DIFF_TEMP_MAX_AGE_SECONDS = 24 * 60 * 60
 
@@ -75,6 +84,16 @@ VERSION_FUNCTION_ARGUMENTS = {
     STOP_VERSION_FUNCTION: ('_version', '_component'),
 }
 DEFAULT_COMPONENT = 'main'
+
+# Directives: -- debee:<name> [object, ...] in a comment of the statement they describe
+DIRECTIVE_PREFIX = 'debee:'
+CONTINUES_DIRECTIVE = 'continues'
+CONTINUED_BY_DIRECTIVE = 'continued-by'
+REPLACES_DIRECTIVE = 'replaces'
+REPLACED_BY_DIRECTIVE = 'replaced-by'
+IGNORE_DIRECTIVE = 'ignore'
+LINK_DIRECTIVES = (CONTINUES_DIRECTIVE, CONTINUED_BY_DIRECTIVE, REPLACES_DIRECTIVE, REPLACED_BY_DIRECTIVE)
+DIRECTIVE_NAMES = LINK_DIRECTIVES + (IGNORE_DIRECTIVE,)
 
 DOLLAR_QUOTE_PATTERN = re.compile(r'\$([A-Za-z_][A-Za-z0-9_]*)?\$')
 TYPE_MODIFIER_PATTERN = re.compile(r'\s*\(.*?\)')
@@ -124,6 +143,8 @@ class Source(str, Enum):
 
 
 ROUTINE_TYPES = (ObjectType.FUNCTION, ObjectType.PROCEDURE)
+CREATE_OPERATIONS = (Operation.CREATE, Operation.CREATE_OR_REPLACE)
+RELATION_TYPES = (ObjectType.TABLE, ObjectType.VIEW, ObjectType.MATERIALIZED_VIEW)  # may carry triggers and indexes
 
 
 class ExtractError(Exception):
@@ -142,6 +163,24 @@ class Statement:
     tokens: List[Token]
     start_line: int
     end_line: int
+    directives: List[Tuple[int, str]] = field(default_factory=list)  # (line, text after 'debee:')
+
+
+@dataclass
+class ObjectReference:
+    """An object named by a rename or a directive."""
+    schema: str
+    object_name: str
+    table_name: Optional[str] = None  # triggers
+    signature: Optional[Tuple[str, ...]] = None  # routines; None = not given
+
+
+@dataclass
+class LinkDirective:
+    """A continues / continued-by / replaces / replaced-by directive of a statement."""
+    name: str
+    targets: List[ObjectReference]
+    line: int
 
 
 @dataclass
@@ -155,6 +194,9 @@ class ObjectChange:
     end_line: int
     signature: Optional[Tuple[str, ...]] = None  # routines: argument types; None = no argument list
     table_name: Optional[str] = None  # triggers: the table they are defined on
+    rename_to: Optional[ObjectReference] = None  # ALTER ... RENAME TO / SET SCHEMA: the new name
+    on_table: Optional[str] = None  # indexes: their table (in the index's schema)
+    links: List[LinkDirective] = field(default_factory=list)
 
 
 @dataclass
@@ -171,6 +213,7 @@ class VersionMarker:
 class ParsedFile:
     changes: List[ObjectChange]
     markers: List[VersionMarker]
+    warnings: List[Tuple[int, str]] = field(default_factory=list)  # (line, message): misplaced directives
 
 
 @dataclass
@@ -206,6 +249,31 @@ class ObjectRevision:
     change: ObjectChange
     position: Position = (0, 0)
     release: Optional[Release] = None
+    origin: Optional['ObjectRevision'] = None  # set on a copy: the revision of the object it continues
+
+
+# What a revision changed: (type, schema, name, table, signature); the signature only for routines
+Identity = Tuple[str, str, str, str, Optional[Tuple[str, ...]]]
+
+
+@dataclass
+class Transition:
+    """Where an object's line changed identity (rename, continues): revisions at or before
+    `position` belong to `from_identity` when walking back from `to_identity`."""
+    position: Position
+    from_identity: Identity
+    to_identity: Identity
+
+
+@dataclass
+class ObjectLink:
+    """source continues as / is replaced by target, stated at (or caused by) revision."""
+    kind: str  # CONTINUES_DIRECTIVE or REPLACES_DIRECTIVE, read as "target <kind> source"
+    source: 'DbObject'
+    target: 'DbObject'
+    revision: ObjectRevision
+    source_signature: Optional[Tuple[str, ...]] = None
+    cause: Optional[str] = None  # None: a directive; 'rename', 'table rename', 'schema rename'
 
 
 @dataclass
@@ -217,14 +285,32 @@ class DbObject:
     revisions: List[ObjectRevision] = field(default_factory=list)
     last_revision: Optional[ObjectRevision] = None  # the definition in effect (see add_revision)
     live_overloads: Dict[Optional[Tuple[str, ...]], ObjectRevision] = field(default_factory=dict, repr=False)
+    moved: bool = False  # renamed away: the name holds no object until it is created again
+    transitions: List[Transition] = field(default_factory=list, repr=False)
+    predecessors: List[ObjectLink] = field(default_factory=list, repr=False)  # it continues / replaces these
+    successors: List[ObjectLink] = field(default_factory=list, repr=False)  # these continue / replace it
 
     @property
     def display_name(self) -> str:
-        if self.table_name:
-            return f'{self.schema}.{self.table_name}.{self.object_name}'
-        if self.object_type is ObjectType.SCHEMA:
-            return self.object_name
-        return f'{self.schema}.{self.object_name}'
+        return format_object_name(self.object_type, self.schema, self.object_name, self.table_name)
+
+    @property
+    def is_live(self) -> bool:
+        if self.moved or self.last_revision is None:
+            return False
+        if self.object_type in ROUTINE_TYPES:
+            return bool(self.live_overloads)
+        return self.last_revision.change.operation is not Operation.DROP
+
+
+@dataclass
+class PendingLink:
+    """A continued-by / replaced-by whose object doesn't exist yet: linked when it is created."""
+    name: str
+    source: DbObject
+    source_signature: Optional[Tuple[str, ...]]
+    reference: ObjectReference
+    revision: ObjectRevision
 
 
 @dataclass
@@ -232,6 +318,7 @@ class ProjectIndex:
     sql_files: List[SqlFile]
     objects: Dict[tuple, DbObject]
     releases: List[Release]  # in start order
+    warnings: List[str] = field(default_factory=list)  # file:line: message
 
     @property
     def has_components(self) -> bool:
@@ -240,6 +327,37 @@ class ProjectIndex:
 
 
 # --- Helpers ---------------------------------------------------------------
+
+
+def format_object_name(object_type: ObjectType, schema: str, object_name: str, table_name: Optional[str]) -> str:
+    if table_name:
+        return f'{schema}.{table_name}.{object_name}'
+    if object_type is ObjectType.SCHEMA:
+        return object_name
+    return f'{schema}.{object_name}'
+
+
+def get_change_identity(change: ObjectChange) -> Identity:
+    signature = change.signature if change.object_type in ROUTINE_TYPES else None
+    return change.object_type.value, change.schema, change.object_name, change.table_name or '', signature
+
+
+def get_renamed_identity(change: ObjectChange) -> Identity:
+    """The identity a RENAME TO / SET SCHEMA change gives its object."""
+    new_name = change.rename_to
+    signature = change.signature if change.object_type in ROUTINE_TYPES else None
+    return (change.object_type.value, new_name.schema, new_name.object_name, new_name.table_name or '', signature)
+
+
+def identity_matches(identity: Identity, tracked: Identity) -> bool:
+    """Same object; a missing signature (DROP of all overloads, link without one) matches every overload."""
+    return identity[:4] == tracked[:4] and (identity[4] is None or tracked[4] is None or identity[4] == tracked[4])
+
+
+def format_identity(identity: Identity) -> str:
+    object_type, schema, object_name, table_name, signature = identity
+    name = format_object_name(ObjectType(object_type), schema, object_name, table_name or None)
+    return name if signature is None else f'{name}({", ".join(signature)})'
 
 
 def is_identifier_start(character: str) -> bool:
@@ -272,22 +390,27 @@ def scan_string(content: str, position: int, line: int, backslash_escapes: bool)
     return length, line, content[position + 1:]
 
 
-def split_sql_statements(content: str, first_line: int = 1) -> List[Statement]:
+def split_sql_statements(content: str, first_line: int = 1,
+                         orphan_directives: Optional[List[Tuple[int, str]]] = None) -> List[Statement]:
     """Split SQL text into statements of tokens. Comments, string literals and psql backslash
     commands never produce statements; a dollar-quoted body is one 'body' token holding its text,
-    so code inside function bodies is not parsed (DO blocks are, see parse_do_block)."""
+    so code inside function bodies is not parsed (DO blocks are, see parse_do_block).
+    A '-- debee:' comment belongs to the statement after it, or to the statement it follows on the
+    statement's last line; one with no statement after it goes to orphan_directives."""
     statements = []
     tokens = []
+    directives = []
     line = first_line
     last_token_line = first_line
     position = 0
     length = len(content)
 
     def finish_statement(end_line: int) -> None:
-        nonlocal tokens
+        nonlocal tokens, directives
         if tokens:
-            statements.append(Statement(tokens, tokens[0].line, end_line))
+            statements.append(Statement(tokens, tokens[0].line, end_line, directives))
             tokens = []
+            directives = []
 
     while position < length:
         character = content[position]
@@ -298,7 +421,15 @@ def split_sql_statements(content: str, first_line: int = 1) -> List[Statement]:
             position += 1
         elif content.startswith('--', position):
             newline = content.find('\n', position)
-            position = length if newline < 0 else newline
+            end = length if newline < 0 else newline
+            comment = content[position + 2:end].strip()
+            if comment.lower().startswith(DIRECTIVE_PREFIX):
+                directive = (line, comment[len(DIRECTIVE_PREFIX):].strip())
+                if not tokens and statements and statements[-1].end_line == line:
+                    statements[-1].directives.append(directive)  # drop table a;  -- debee:...
+                else:
+                    directives.append(directive)
+            position = end
         elif content.startswith('/*', position):
             depth = 0
             while position < length:
@@ -377,6 +508,8 @@ def split_sql_statements(content: str, first_line: int = 1) -> List[Statement]:
             last_token_line = line
 
     finish_statement(last_token_line)
+    if orphan_directives is not None:
+        orphan_directives.extend(directives)
     return statements
 
 
@@ -576,8 +709,10 @@ def parse_create(cursor: TokenCursor, statement: Statement, default_schema: str)
         table_parts = cursor.read_qualified_name()
         if table_parts is None:
             return []
-        schema, _ = split_qualified_name(table_parts, default_schema)
-        return change(ObjectType.INDEX, schema, index_name)  # an index lives in its table's schema
+        schema, table_name = split_qualified_name(table_parts, default_schema)
+        index_change = change(ObjectType.INDEX, schema, index_name)  # an index lives in its table's schema
+        index_change[0].on_table = table_name
+        return index_change
 
     if kind in ('function', 'procedure'):
         object_type = ObjectType(kind)
@@ -649,11 +784,60 @@ def parse_drop(cursor: TokenCursor, statement: Statement, default_schema: str) -
     return changes
 
 
+def parse_rename(cursor: TokenCursor, schema: str, object_name: str,
+                 table_name: Optional[str] = None) -> Optional[ObjectReference]:
+    """The new name after RENAME TO new / SET SCHEMA new; None for any other action."""
+    if cursor.accept_words('rename', 'to'):
+        new_name = cursor.read_identifier()
+        return None if new_name is None else ObjectReference(schema, new_name, table_name)
+    if cursor.accept_words('set', 'schema'):
+        new_schema = cursor.read_identifier()
+        return None if new_schema is None else ObjectReference(new_schema, object_name, table_name)
+    return None
+
+
 def parse_alter(cursor: TokenCursor, statement: Statement, default_schema: str) -> List[ObjectChange]:
+    """ALTER of a table, view, materialized view or index; of a schema, routine or trigger only
+    RENAME TO / SET SCHEMA (the other actions are not tracked)."""
+    def change(object_type, schema, object_name, rename_to=None, signature=None, table_name=None):
+        return [ObjectChange(object_type, schema, object_name, Operation.ALTER, statement.start_line,
+                             statement.end_line, signature, table_name, rename_to)]
+
     if cursor.accept_words('materialized', 'view'):
         object_type = ObjectType.MATERIALIZED_VIEW
     else:
         kind = cursor.read_word()
+        if kind == 'schema':
+            schema_name = cursor.read_identifier()
+            if schema_name is None or not cursor.accept_words('rename', 'to'):
+                return []
+            new_name = cursor.read_identifier()
+            if new_name is None:
+                return []
+            return change(ObjectType.SCHEMA, schema_name, schema_name, ObjectReference(new_name, new_name))
+        if kind in ('function', 'procedure'):
+            object_type = ObjectType(kind)
+            parts = cursor.read_qualified_name()
+            if parts is None:
+                return []
+            argument_list = cursor.read_parenthesized()
+            signature = None if argument_list is None else parse_signature(argument_list, object_type)
+            schema, object_name = split_qualified_name(parts, default_schema)
+            rename_to = parse_rename(cursor, schema, object_name)
+            return [] if rename_to is None else change(object_type, schema, object_name, rename_to, signature)
+        if kind == 'trigger':
+            trigger_name = cursor.read_identifier()
+            if trigger_name is None or not cursor.accept_words('on'):
+                return []
+            table_parts = cursor.read_qualified_name()
+            if table_parts is None or not cursor.accept_words('rename', 'to'):
+                return []
+            new_name = cursor.read_identifier()
+            if new_name is None:
+                return []
+            schema, table_name = split_qualified_name(table_parts, default_schema)
+            return change(ObjectType.TRIGGER, schema, trigger_name, ObjectReference(schema, new_name, table_name),
+                          table_name=table_name)
         if kind not in ('table', 'view', 'index'):
             return []
         object_type = ObjectType(kind)
@@ -665,7 +849,7 @@ def parse_alter(cursor: TokenCursor, statement: Statement, default_schema: str) 
     if parts is None:
         return []
     schema, object_name = split_qualified_name(parts, default_schema)
-    return [ObjectChange(object_type, schema, object_name, Operation.ALTER, statement.start_line, statement.end_line)]
+    return change(object_type, schema, object_name, parse_rename(cursor, schema, object_name))
 
 
 def parse_search_path_schema(cursor: TokenCursor) -> Optional[str]:
@@ -697,15 +881,19 @@ def parse_statement(statement: Statement, default_schema: str) -> Tuple[List[Obj
     return [], default_schema
 
 
-def parse_do_block(statement: Statement, default_schema: str) -> List[ObjectChange]:
+def parse_do_block(statement: Statement, default_schema: str, warnings: List[Tuple[int, str]]) -> List[ObjectChange]:
     """Changes made by a DO block: it runs during the migration, unlike a function body. Finds DDL
     that starts a PL/pgSQL statement (first, or after begin / then / else / loop); DDL built as a
-    string for EXECUTE can't be known without running it."""
+    string for EXECUTE can't be known without running it. Directives inside the block apply too."""
     body = next((token for token in statement.tokens if token.kind == 'body'), None)
     if body is None:
         return []
     changes = []
     for inner_statement in split_sql_statements(body.text, body.line):
+        ignored, links = parse_directives(inner_statement, default_schema, warnings)
+        if ignored:
+            continue
+        inner_changes = []
         tokens = inner_statement.tokens
         for index, token in enumerate(tokens):
             if token.kind != 'word' or token.text not in DDL_VERBS:
@@ -713,7 +901,66 @@ def parse_do_block(statement: Statement, default_schema: str) -> List[ObjectChan
             previous = tokens[index - 1] if index else None
             if previous is None or (previous.kind == 'word' and previous.text in PLPGSQL_STATEMENT_STARTERS):
                 sub_statement = Statement(tokens[index:], token.line, inner_statement.end_line)
-                changes.extend(parse_statement(sub_statement, default_schema)[0])
+                inner_changes.extend(parse_statement(sub_statement, default_schema)[0])
+        changes.extend(attach_links(links, inner_changes, warnings))
+    return changes
+
+
+def parse_object_references(text: str, default_schema: str) -> Tuple[List[ObjectReference], Optional[str]]:
+    """'schema.name, name(integer, text), schema.table.trigger' -> references, or an error message."""
+    statements = split_sql_statements(text)
+    cursor = TokenCursor(statements[0].tokens if statements else [])
+    references = []
+    while True:
+        parts = cursor.read_qualified_name()
+        if parts is None:
+            return references, 'expected an object name' + (' after ","' if references else '')
+        argument_list = cursor.read_parenthesized()
+        signature = None if argument_list is None else parse_signature(argument_list, ObjectType.FUNCTION)
+        if len(parts) >= 3:
+            references.append(ObjectReference(parts[-3], parts[-1], parts[-2], signature))
+        else:
+            references.append(ObjectReference(*split_qualified_name(parts, default_schema), signature=signature))
+        if not cursor.accept_punct(','):
+            break
+    if cursor.peek() is not None or len(statements) > 1:
+        return references, f'unexpected "{join_tokens(cursor.tokens[cursor.position:])}"'
+    return references, None
+
+
+def parse_directives(statement: Statement, default_schema: str,
+                     warnings: List[Tuple[int, str]]) -> Tuple[bool, List[LinkDirective]]:
+    """The statement's debee: directives: (ignore it, its link directives). Mistakes become warnings."""
+    ignored = False
+    links = []
+    for line, text in statement.directives:
+        name, _, rest = text.partition(' ')
+        name = name.lower()
+        if name not in DIRECTIVE_NAMES:
+            warnings.append((line, f'unknown directive {DIRECTIVE_PREFIX}{name} (use {", ".join(DIRECTIVE_NAMES)})'))
+        elif name == IGNORE_DIRECTIVE:
+            ignored = True  # anything after it is a reason for the reader
+        else:
+            targets, error = parse_object_references(rest, default_schema)
+            if error:
+                warnings.append((line, f'{DIRECTIVE_PREFIX}{name}: {error}'))
+            else:
+                links.append(LinkDirective(name, targets, line))
+    return ignored, links
+
+
+def attach_links(links: List[LinkDirective], changes: List[ObjectChange],
+                 warnings: List[Tuple[int, str]]) -> List[ObjectChange]:
+    """Give each link directive to the statement's changes it fits: continues / replaces to a CREATE,
+    continued-by / replaced-by to a DROP."""
+    for link in links:
+        operations = CREATE_OPERATIONS if link.name in (CONTINUES_DIRECTIVE, REPLACES_DIRECTIVE) else (Operation.DROP,)
+        fitting = [change for change in changes if change.operation in operations]
+        if not fitting:
+            expected = 'CREATE' if operations is CREATE_OPERATIONS else 'DROP'
+            warnings.append((link.line, f'{DIRECTIVE_PREFIX}{link.name} belongs to a {expected} of a tracked object'))
+        for change in fitting:
+            change.links.append(link)
     return changes
 
 
@@ -753,18 +1000,26 @@ def parse_sql_file(content: str) -> ParsedFile:
     search_path: debee runs each file in its own psql session."""
     changes = []
     markers = []
+    warnings = []
+    orphan_directives = []
     default_schema = DEFAULT_SCHEMA
-    for statement in split_sql_statements(content):
+    for statement in split_sql_statements(content, orphan_directives=orphan_directives):
+        ignored, links = parse_directives(statement, default_schema, warnings)
+        if ignored:
+            continue
         if TokenCursor(statement.tokens).is_words('do'):
-            changes.extend(parse_do_block(statement, default_schema))
-            continue
-        marker = parse_version_marker(statement)
-        if marker is not None:
-            markers.append(marker)
-            continue
-        statement_changes, default_schema = parse_statement(statement, default_schema)
-        changes.extend(statement_changes)
-    return ParsedFile(changes, markers)
+            statement_changes = parse_do_block(statement, default_schema, warnings)
+        else:
+            marker = parse_version_marker(statement)
+            if marker is not None:
+                markers.append(marker)
+                statement_changes = []
+            else:
+                statement_changes, default_schema = parse_statement(statement, default_schema)
+        changes.extend(attach_links(links, statement_changes, warnings))
+    for line, text in orphan_directives:
+        warnings.append((line, f'{DIRECTIVE_PREFIX}{text} has no statement after it'))
+    return ParsedFile(changes, markers, warnings)
 
 
 def decode_sql(content: bytes) -> str:
@@ -774,12 +1029,26 @@ def decode_sql(content: bytes) -> str:
         return content.decode('latin-1')
 
 
+def map_reference_to_record(reference: ObjectReference) -> dict:
+    return {'schema': reference.schema, 'object_name': reference.object_name, 'table_name': reference.table_name,
+            'signature': None if reference.signature is None else list(reference.signature)}
+
+
+def map_record_to_reference(record: dict) -> ObjectReference:
+    return ObjectReference(record['schema'], record['object_name'], record['table_name'],
+                           None if record['signature'] is None else tuple(record['signature']))
+
+
 def map_change_to_record(change: ObjectChange) -> dict:
     return {
         'object_type': change.object_type.value, 'schema': change.schema, 'object_name': change.object_name,
         'operation': change.operation.value, 'start_line': change.start_line, 'end_line': change.end_line,
         'signature': None if change.signature is None else list(change.signature),
         'table_name': change.table_name,
+        'rename_to': None if change.rename_to is None else map_reference_to_record(change.rename_to),
+        'on_table': change.on_table,
+        'links': [{'name': link.name, 'line': link.line,
+                   'targets': [map_reference_to_record(target) for target in link.targets]} for link in change.links],
     }
 
 
@@ -787,7 +1056,10 @@ def map_record_to_change(record: dict) -> ObjectChange:
     return ObjectChange(
         ObjectType(record['object_type']), record['schema'], record['object_name'], Operation(record['operation']),
         record['start_line'], record['end_line'],
-        None if record['signature'] is None else tuple(record['signature']), record['table_name'])
+        None if record['signature'] is None else tuple(record['signature']), record['table_name'],
+        None if record['rename_to'] is None else map_record_to_reference(record['rename_to']), record['on_table'],
+        [LinkDirective(link['name'], [map_record_to_reference(target) for target in link['targets']], link['line'])
+         for link in record['links']])
 
 
 def map_marker_to_record(marker: VersionMarker) -> dict:
@@ -968,7 +1240,8 @@ def parse_sql_files(sql_files: List[SqlFile], use_cache: bool) -> Dict[str, Pars
         cached = cached_files.get(sql_file.file_name)
         if cached and cached.get('sha256') == content_hash:
             parsed_file = ParsedFile([map_record_to_change(record) for record in cached['changes']],
-                                     [map_record_to_marker(record) for record in cached['markers']])
+                                     [map_record_to_marker(record) for record in cached['markers']],
+                                     [tuple(warning) for warning in cached['warnings']])
         else:
             parsed_file = parse_sql_file(decode_sql(content))
             parsed_count += 1
@@ -977,6 +1250,7 @@ def parse_sql_files(sql_files: List[SqlFile], use_cache: bool) -> Dict[str, Pars
             'sha256': content_hash,
             'changes': [map_change_to_record(change) for change in parsed_file.changes],
             'markers': [map_marker_to_record(marker) for marker in parsed_file.markers],
+            'warnings': parsed_file.warnings,
         }
     print(f'Scanned {len(sql_files)} SQL files ({parsed_count} parsed, {len(sql_files) - parsed_count} from cache)',
           file=sys.stderr)
@@ -985,17 +1259,25 @@ def parse_sql_files(sql_files: List[SqlFile], use_cache: bool) -> Dict[str, Pars
     return parsed_files
 
 
-def add_revision(objects: Dict[tuple, DbObject], revision: ObjectRevision) -> None:
+def get_or_create_object(objects: Dict[tuple, DbObject], object_type: ObjectType, schema: str, object_name: str,
+                         table_name: Optional[str]) -> DbObject:
+    key = (schema, object_name, object_type.value, table_name or '')
+    db_object = objects.get(key)
+    if db_object is None:
+        db_object = objects[key] = DbObject(object_type, schema, object_name, table_name)
+    return db_object
+
+
+def add_revision(objects: Dict[tuple, DbObject], revision: ObjectRevision) -> DbObject:
     """Append a revision to its object. A routine's last revision is the newest definition of an
     overload that still exists: dropping one overload doesn't hide the others."""
     change = revision.change
-    key = (change.schema, change.object_name, change.object_type.value, change.table_name or '')
-    db_object = objects.get(key)
-    if db_object is None:
-        db_object = objects[key] = DbObject(change.object_type, change.schema, change.object_name, change.table_name)
+    db_object = get_or_create_object(objects, change.object_type, change.schema, change.object_name, change.table_name)
     revision.number = len(db_object.revisions) + 1
     db_object.revisions.append(revision)
     db_object.last_revision = revision
+    if change.operation in CREATE_OPERATIONS:
+        db_object.moved = False
 
     if change.object_type in ROUTINE_TYPES:
         live_overloads = db_object.live_overloads
@@ -1008,18 +1290,276 @@ def add_revision(objects: Dict[tuple, DbObject], revision: ObjectRevision) -> No
             live_overloads.pop(change.signature, None)
             if live_overloads:
                 db_object.last_revision = list(live_overloads.values())[-1]
+    return db_object
+
+
+def get_latest_signature(db_object: DbObject) -> Optional[Tuple[str, ...]]:
+    """The overload a link or rename without an argument list means: the only live one, else the
+    newest one with an argument list."""
+    live_signatures = [signature for signature in db_object.live_overloads if signature is not None]
+    if len(live_signatures) == 1:
+        return live_signatures[0]
+    for revision in reversed(db_object.revisions):
+        if revision.change.signature is not None:
+            return revision.change.signature
+    return None
+
+
+def get_object_identity(db_object: DbObject, signature: Optional[Tuple[str, ...]] = None) -> Identity:
+    if db_object.object_type not in ROUTINE_TYPES:
+        signature = None
+    return db_object.object_type.value, db_object.schema, db_object.object_name, db_object.table_name or '', signature
+
+
+def walk_lineage(db_object: DbObject, identity: Identity, start_index: int):
+    """The revisions of one line of an object, newest first, from start_index back: those of
+    `identity`, and before a rename or continuation those of the identity it came from."""
+    start_position = db_object.revisions[start_index].position
+    transitions = sorted((transition for transition in db_object.transitions if transition.position <= start_position),
+                         key=lambda transition: transition.position, reverse=True)
+    transition_index = 0
+    for index in range(start_index, -1, -1):
+        revision = db_object.revisions[index]
+        while transition_index < len(transitions) and revision.position <= transitions[transition_index].position:
+            transition = transitions[transition_index]
+            if identity_matches(transition.to_identity, identity):
+                identity = transition.from_identity
+            transition_index += 1
+        if identity_matches(get_change_identity(revision.change), identity):
+            yield revision
+
+
+def find_copy(db_object: DbObject, revision: ObjectRevision) -> ObjectRevision:
+    origin = revision.origin or revision
+    return next(candidate for candidate in db_object.revisions if (candidate.origin or candidate) is origin)
+
+
+def renumber_revisions(db_object: DbObject) -> None:
+    db_object.revisions.sort(key=lambda revision: revision.position)
+    for number, revision in enumerate(db_object.revisions, 1):
+        revision.number = number
+
+
+def continue_object(source: DbObject, source_identity: Identity, target: DbObject, target_identity: Identity,
+                    revision: ObjectRevision, cause: Optional[str]) -> None:
+    """target carries on source's line: it gets copies of the line's revisions up to `revision` (the
+    rename, or the statement with the directive), so its history and points reach back across the
+    change of name or signature."""
+    cut = max((index for index, candidate in enumerate(source.revisions) if candidate.position <= revision.position),
+              default=None)
+    line = [] if cut is None else list(walk_lineage(source, source_identity, cut))
+    known = {id(candidate.origin or candidate) for candidate in target.revisions}
+    for candidate in reversed(line):
+        origin = candidate.origin or candidate
+        if id(origin) not in known:
+            known.add(id(origin))
+            target.revisions.append(ObjectRevision(0, candidate.sql_file, candidate.change, candidate.position,
+                                                   candidate.release, origin))
+    for transition in source.transitions:
+        if transition.position <= revision.position and transition not in target.transitions:
+            target.transitions.append(transition)
+    if source_identity != target_identity:
+        target.transitions.append(Transition(line[0].position if line else revision.position,
+                                             source_identity, target_identity))
+    renumber_revisions(target)
+    link = ObjectLink(CONTINUES_DIRECTIVE, source, target, revision, source_identity[4], cause)
+    if source is not target:  # a new overload continuing an old one is listed once
+        source.successors.append(link)
+    target.predecessors.append(link)
+
+
+def move_object(objects: Dict[tuple, DbObject], source: DbObject, new_schema: str, new_name: str,
+                new_table: Optional[str], revision: ObjectRevision, cause: str,
+                signatures: Optional[List[Optional[Tuple[str, ...]]]] = None) -> DbObject:
+    """A rename: the live object (for a routine: the given overloads, default all live ones) continues
+    under the new name, the old name holds nothing until it is created again."""
+    target = get_or_create_object(objects, source.object_type, new_schema, new_name, new_table)
+    if source.object_type in ROUTINE_TYPES:
+        for signature in signatures if signatures is not None else list(source.live_overloads):
+            continue_object(source, get_object_identity(source, signature), target,
+                            get_object_identity(target, signature), revision, cause)
+            live_revision = source.live_overloads.pop(signature, None)
+            if live_revision is not None:
+                target.live_overloads.pop(signature, None)
+                target.live_overloads[signature] = find_copy(target, live_revision)
+        if target.live_overloads:
+            target.last_revision = list(target.live_overloads.values())[-1]
+        elif target.last_revision is None and target.revisions:
+            target.last_revision = target.revisions[-1]
+        if source.live_overloads:
+            source.last_revision = list(source.live_overloads.values())[-1]
+        else:
+            source.moved = True
+    else:
+        continue_object(source, get_object_identity(source), target, get_object_identity(target), revision, cause)
+        target.last_revision = find_copy(target, source.last_revision)
+        source.moved = True
+    target.moved = False
+    return target
+
+
+def link_replacement(source: DbObject, target: DbObject, revision: ObjectRevision) -> None:
+    """target took over from source: linked, the histories stay apart."""
+    if any(link.target is target and link.kind == REPLACES_DIRECTIVE for link in source.successors):
+        return
+    link = ObjectLink(REPLACES_DIRECTIVE, source, target, revision)
+    source.successors.append(link)
+    target.predecessors.append(link)
+
+
+def find_link_object(objects: Dict[tuple, DbObject], reference: ObjectReference,
+                     preferred_type: ObjectType) -> Optional[DbObject]:
+    """The object a directive names: the same type as the statement's object when there are several."""
+    candidates = [db_object for db_object in objects.values()
+                  if (db_object.schema, db_object.object_name, db_object.table_name or '')
+                  == (reference.schema, reference.object_name, reference.table_name or '')
+                  and (reference.signature is None
+                       or any(revision.change.signature == reference.signature for revision in db_object.revisions))]
+    preferred = [db_object for db_object in candidates if db_object.object_type is preferred_type]
+    if preferred:
+        return preferred[0]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def reference_matches(reference: ObjectReference, change: ObjectChange) -> bool:
+    return ((reference.schema, reference.object_name, reference.table_name or '')
+            == (change.schema, change.object_name, change.table_name or '')
+            and (reference.signature is None or reference.signature == change.signature))
+
+
+def format_reference(reference: ObjectReference) -> str:
+    name = format_object_name(ObjectType.TABLE, reference.schema, reference.object_name, reference.table_name)
+    return name if reference.signature is None else f'{name}({", ".join(reference.signature)})'
+
+
+class IndexBuilder:
+    """Builds the objects in run order: revisions, versions, renames and directive links."""
+
+    def __init__(self):
+        self.objects = {}
+        self.warnings = []
+        self.pending_links = []
+        self.index_tables = {}  # (schema, index name) -> table name
+
+    def warn(self, sql_file: SqlFile, line: int, message: str) -> None:
+        self.warnings.append(f'{sql_file.file_name}:{line}: {message}')
+
+    def add_change(self, sql_file: SqlFile, change: ObjectChange, position: Position, release: Optional[Release]) -> None:
+        if change.rename_to is not None and change.object_type in ROUTINE_TYPES and change.signature is None:
+            existing = self.objects.get((change.schema, change.object_name, change.object_type.value, ''))
+            if existing is not None:
+                change.signature = get_latest_signature(existing)  # ALTER FUNCTION f RENAME TO g: its only overload
+        revision = ObjectRevision(0, sql_file, change, position, release)
+        db_object = add_revision(self.objects, revision)
+
+        if change.object_type is ObjectType.INDEX:
+            if change.operation in CREATE_OPERATIONS and change.on_table:
+                self.index_tables[(change.schema, change.object_name)] = change.on_table
+            elif change.operation is Operation.DROP:
+                self.index_tables.pop((change.schema, change.object_name), None)
+        if change.rename_to is not None:
+            self.rename(db_object, revision)
+        if change.operation in CREATE_OPERATIONS:
+            self.resolve_pending_links(db_object, change)
+        for link in change.links:
+            for reference in link.targets:
+                self.apply_link(link, reference, db_object, revision)
+
+    def rename(self, db_object: DbObject, revision: ObjectRevision) -> None:
+        change = revision.change
+        new_name = change.rename_to
+        if db_object.object_type is ObjectType.SCHEMA:
+            old_schema = db_object.schema
+            move_object(self.objects, db_object, new_name.object_name, new_name.object_name, None, revision, 'rename')
+            for other in list(self.objects.values()):
+                if other.schema == old_schema and other.object_type is not ObjectType.SCHEMA and other.is_live:
+                    move_object(self.objects, other, new_name.object_name, other.object_name, other.table_name,
+                                revision, 'schema rename')
+            self.index_tables = {(new_name.object_name if schema == old_schema else schema, index_name): table
+                                 for (schema, index_name), table in self.index_tables.items()}
+            return
+
+        signatures = [change.signature] if db_object.object_type in ROUTINE_TYPES else None
+        move_object(self.objects, db_object, new_name.schema, new_name.object_name, new_name.table_name,
+                    revision, 'rename', signatures)
+        if db_object.object_type in RELATION_TYPES:
+            self.move_dependents(db_object.schema, db_object.object_name, new_name.schema, new_name.object_name, revision)
+
+    def move_dependents(self, old_schema: str, old_table: str, new_schema: str, new_table: str,
+                        revision: ObjectRevision) -> None:
+        """Triggers follow their table; indexes follow it to another schema."""
+        for other in list(self.objects.values()):
+            if other.object_type is ObjectType.TRIGGER and other.schema == old_schema \
+                    and other.table_name == old_table and other.is_live:
+                move_object(self.objects, other, new_schema, other.object_name, new_table, revision, 'table rename')
+        for (schema, index_name), table in list(self.index_tables.items()):
+            if (schema, table) != (old_schema, old_table):
+                continue
+            del self.index_tables[(schema, index_name)]
+            self.index_tables[(new_schema, index_name)] = new_table
+            index_object = self.objects.get((schema, index_name, ObjectType.INDEX.value, ''))
+            if new_schema != old_schema and index_object is not None and index_object.is_live:
+                move_object(self.objects, index_object, new_schema, index_name, None, revision, 'table rename')
+
+    def apply_link(self, link: LinkDirective, reference: ObjectReference, db_object: DbObject,
+                   revision: ObjectRevision) -> None:
+        change = revision.change
+        if link.name in (CONTINUES_DIRECTIVE, REPLACES_DIRECTIVE):  # on a CREATE: the reference came before
+            source = find_link_object(self.objects, reference, change.object_type)
+            if source is None or not any(candidate.position < revision.position for candidate in source.revisions):
+                self.warn(revision.sql_file, link.line, f'{DIRECTIVE_PREFIX}{link.name} {format_reference(reference)}: '
+                          'no such object before this statement')
+            elif link.name == REPLACES_DIRECTIVE:
+                link_replacement(source, db_object, revision)
+            else:
+                self.continue_line(source, reference.signature, db_object, get_change_identity(change), revision)
+            return
+        # on a DROP: the reference exists already or is created later
+        target = find_link_object(self.objects, reference, change.object_type)
+        pending = PendingLink(link.name, db_object, change.signature, reference, revision)
+        if target is not None and target is not db_object and target.is_live:
+            self.complete_link(pending, target, target.last_revision.change)
+        else:
+            self.pending_links.append(pending)
+
+    def continue_line(self, source: DbObject, source_signature: Optional[Tuple[str, ...]], target: DbObject,
+                      target_identity: Identity, revision: ObjectRevision) -> None:
+        if source.object_type in ROUTINE_TYPES and source_signature is None:
+            source_signature = get_latest_signature(source)
+        continue_object(source, get_object_identity(source, source_signature), target, target_identity, revision, None)
+
+    def complete_link(self, pending: PendingLink, target: DbObject, target_change: ObjectChange) -> None:
+        if pending.name == REPLACED_BY_DIRECTIVE:
+            link_replacement(pending.source, target, pending.revision)
+        else:
+            target_identity = get_object_identity(target, pending.reference.signature or target_change.signature)
+            self.continue_line(pending.source, pending.source_signature, target, target_identity, pending.revision)
+
+    def resolve_pending_links(self, db_object: DbObject, change: ObjectChange) -> None:
+        for pending in list(self.pending_links):
+            if pending.source is not db_object and reference_matches(pending.reference, change):
+                self.pending_links.remove(pending)
+                self.complete_link(pending, db_object, change)
+
+    def finish(self) -> None:
+        for pending in self.pending_links:
+            self.warn(pending.revision.sql_file, pending.revision.change.start_line,
+                      f'{DIRECTIVE_PREFIX}{pending.name} {format_reference(pending.reference)}: '
+                      'never created after this statement')
 
 
 def build_index(sql_files: List[SqlFile], parsed_files: Dict[str, ParsedFile]) -> ProjectIndex:
     """Every object with its revisions in run order, and the versions they belong to. A version runs
     from its start to its stop, or to the next start of its component when the stop is missing;
     only numbered migrations carry versions (post-update and ad-hoc scripts run outside them)."""
-    objects = {}
+    builder = IndexBuilder()
     releases = []
     open_releases = {}  # component -> Release; the last one started is the innermost
     last_migration_index = -1
     for file_index, sql_file in enumerate(sql_files):
         parsed_file = parsed_files[sql_file.file_name]
+        for line, message in parsed_file.warnings:
+            builder.warn(sql_file, line, message)
         carries_versions = sql_file.migration_number is not None
         if carries_versions:
             last_migration_index = file_index
@@ -1041,15 +1581,25 @@ def build_index(sql_files: List[SqlFile], parsed_files: Dict[str, ParsedFile]) -
                     open_releases[event.component] = release
                 continue
             release = list(open_releases.values())[-1] if carries_versions and open_releases else None
-            add_revision(objects, ObjectRevision(0, sql_file, event, position, release))
+            builder.add_change(sql_file, event, position, release)
     for release in open_releases.values():
         release.end_position = (last_migration_index, sys.maxsize)  # never ended: up to the last migration
-    return ProjectIndex(sql_files, objects, releases)
+    builder.finish()
+    return ProjectIndex(sql_files, builder.objects, releases, builder.warnings)
 
 
 def extract_index(use_cache: bool) -> ProjectIndex:
     sql_files = get_sql_files(read_setting(ADHOC_DIRECTORY_VARIABLE))
     return build_index(sql_files, parse_sql_files(sql_files, use_cache))
+
+
+def print_warnings(index: ProjectIndex, in_full: bool) -> None:
+    if in_full:
+        for warning in index.warnings:
+            print(f'Warning: {warning}', file=sys.stderr)
+    elif index.warnings:
+        print(f'{format_count(len(index.warnings), "warning")} about renames and directives '
+              '(the report lists them)', file=sys.stderr)
 
 
 def find_object(objects: Dict[tuple, DbObject], reference: str, object_type: Optional[str]) -> DbObject:
@@ -1106,24 +1656,41 @@ def find_release(releases: List[Release], point: str) -> Release:
     return candidates[-1]
 
 
+def find_revision_as_of(db_object: DbObject, label: str, is_included) -> ObjectRevision:
+    """The last revision a point includes, following the line of the definition in effect: another
+    overload of a routine, or the object a renamed one replaced under the same name, doesn't count
+    unless the line has nothing at that point."""
+    candidates = [revision for revision in db_object.revisions if is_included(revision)]
+    if not candidates:
+        replaced = [link.source.display_name for link in db_object.predecessors if link.kind == REPLACES_DIRECTIVE]
+        hint = f' (it replaces {", ".join(replaced)})' if replaced else ''
+        raise ExtractError(f'{db_object.display_name} does not exist yet as of {label}{hint}')
+    current = db_object.last_revision
+    identity = get_change_identity(current.change)
+    in_line = next((revision for revision in walk_lineage(db_object, identity, current.number - 1)
+                    if is_included(revision)), None)
+    if in_line is not None:
+        return in_line
+    fallback = candidates[-1]
+    print(f'Note: {format_identity(identity)} has no revision as of {label}; '
+          f'using r{fallback.number} of {format_identity(get_change_identity(fallback.change))}', file=sys.stderr)
+    return fallback
+
+
 def resolve_revision(db_object: DbObject, point: str, releases: List[Release]) -> ObjectRevision:
     """A revision from N (1-based), -N (from the end), @NNN (the last revision as of migration NNN)
     or vX[:component] (the last revision as of the end of version X)."""
     revisions = db_object.revisions
     if point.startswith('@'):
         migration_number = parse_migration_point(point)
-        candidates = [revision for revision in revisions
-                      if revision.sql_file.migration_number is not None
-                      and revision.sql_file.migration_number <= migration_number]
-        if not candidates:
-            raise ExtractError(f'{db_object.display_name} does not exist yet as of migration {point[1:]}')
-        return candidates[-1]
+        return find_revision_as_of(
+            db_object, f'migration {point[1:]}',
+            lambda revision: revision.sql_file.migration_number is not None
+            and revision.sql_file.migration_number <= migration_number)
     if is_release_point(point):
         release = find_release(releases, point)
-        candidates = [revision for revision in revisions if revision.position <= release.end_position]
-        if not candidates:
-            raise ExtractError(f'{db_object.display_name} does not exist yet as of {format_release_label(release)}')
-        return candidates[-1]
+        return find_revision_as_of(db_object, format_release_label(release),
+                                   lambda revision: revision.position <= release.end_position)
     try:
         number = int(point)
     except ValueError:
@@ -1135,32 +1702,34 @@ def resolve_revision(db_object: DbObject, point: str, releases: List[Release]) -
 
 
 def get_default_diff_revisions(db_object: DbObject) -> Tuple[ObjectRevision, ObjectRevision]:
-    """The definition in effect and the revision before it — for a routine, the revision before it of
-    the same overload, so dropping an old overload doesn't hide the change that matters."""
+    """The definition in effect and the revision before it in its line — for a routine the same
+    overload, across renames the old name — so dropping another overload doesn't hide the change
+    that matters. A DROP before a re-create is skipped: the definitions are compared."""
     if len(db_object.revisions) < 2:
         raise ExtractError(f'{db_object.display_name} has only one revision; nothing to compare')
     current = db_object.last_revision
     earlier_revisions = db_object.revisions[:current.number - 1]
     if not earlier_revisions:
         return current, db_object.revisions[-1]
-    if db_object.object_type in ROUTINE_TYPES:
-        same_overload = [revision for revision in earlier_revisions
-                         if revision.change.signature == current.change.signature]
-        if same_overload:
-            return same_overload[-1], current
-    return earlier_revisions[-1], current
+    in_line = next((revision for revision in walk_lineage(db_object, get_change_identity(current.change), current.number - 1)
+                    if revision is not current and revision.change.operation is not Operation.DROP), None)
+    return in_line or earlier_revisions[-1], current
 
 
 def build_revision_text(db_object: DbObject, revision: ObjectRevision) -> str:
     """The SQL of a revision, cut from its file. An ALTER is shown with the statements it builds on
-    (back to the last CREATE), so a table's revision reads as its definition at that point."""
-    first_index = revision.number - 1
+    (back to the last CREATE, across renames), so a table's revision reads as its definition at that point."""
+    part_revisions = [revision]
     if revision.change.operation is Operation.ALTER:
-        while first_index > 0 and db_object.revisions[first_index].change.operation is Operation.ALTER:
-            first_index -= 1
+        for earlier in walk_lineage(db_object, get_change_identity(revision.change), revision.number - 1):
+            if earlier is revision:
+                continue
+            part_revisions.append(earlier)
+            if earlier.change.operation is not Operation.ALTER:
+                break
     parts = []
     lines_by_path = {}
-    for part_revision in db_object.revisions[first_index:revision.number]:
+    for part_revision in reversed(part_revisions):
         path = part_revision.sql_file.path
         if path not in lines_by_path:
             lines_by_path[path] = read_file_lines(path)
@@ -1216,8 +1785,47 @@ def map_object_to_json(db_object: DbObject) -> dict:
             update['signature'] = format_signature(revision.change.signature)
         update['version'] = revision.release.version if revision.release else None
         update['component'] = revision.release.component if revision.release else None
+        name = get_revision_name(db_object, revision)
+        if name:
+            update['name'] = name
+        if revision.change.rename_to is not None:
+            update['renamed_to'] = format_identity(get_renamed_identity(revision.change))
         record['all_updates'].append(update)
+    for key, links, is_predecessor in (('continues', get_links(db_object.predecessors, CONTINUES_DIRECTIVE), True),
+                                       ('replaces', get_links(db_object.predecessors, REPLACES_DIRECTIVE), True),
+                                       ('continued_by', get_links(db_object.successors, CONTINUES_DIRECTIVE), False),
+                                       ('replaced_by', get_links(db_object.successors, REPLACES_DIRECTIVE), False)):
+        if links:
+            record[key] = [map_link_to_json(link, is_predecessor) for link in links]
     return record
+
+
+def get_links(links: List[ObjectLink], kind: str) -> List[ObjectLink]:
+    return [link for link in links if link.kind == kind]
+
+
+def format_link_object(link: ObjectLink, is_predecessor: bool) -> str:
+    if not is_predecessor:
+        return link.target.display_name
+    if link.kind == CONTINUES_DIRECTIVE:
+        return format_identity(get_object_identity(link.source, link.source_signature))
+    return link.source.display_name
+
+
+def map_link_to_json(link: ObjectLink, is_predecessor: bool) -> dict:
+    revision = link.revision
+    return {'object': format_link_object(link, is_predecessor), 'cause': link.cause or 'directive',
+            'file': revision.sql_file.file_name, 'line': revision.change.start_line,
+            'version': revision.release.version if revision.release else None}
+
+
+def get_revision_name(db_object: DbObject, revision: ObjectRevision) -> Optional[str]:
+    """The name a revision was made under, when it isn't the object's own (before a rename)."""
+    change = revision.change
+    if (change.object_type, change.schema, change.object_name, change.table_name or '') == \
+            (db_object.object_type, db_object.schema, db_object.object_name, db_object.table_name or ''):
+        return None
+    return format_object_name(change.object_type, change.schema, change.object_name, change.table_name)
 
 
 def generate_json(objects: Dict[tuple, DbObject]) -> str:
@@ -1262,8 +1870,8 @@ def generate_markdown(objects: Dict[tuple, DbObject]) -> str:
     for db_object in objects.values():
         count_by_type[db_object.object_type.value] = count_by_type.get(db_object.object_type.value, 0) + 1
         count_by_schema[db_object.schema] = count_by_schema.get(db_object.schema, 0) + 1
-        adhoc_update_count += len(split_revisions_by_source(db_object)[1])
-    update_count = sum(len(db_object.revisions) for db_object in objects.values())
+        adhoc_update_count += sum(1 for revision in split_revisions_by_source(db_object)[1] if revision.origin is None)
+    update_count = sum(1 for db_object in objects.values() for revision in db_object.revisions if revision.origin is None)
     lines += [
         '\n## Summary',
         f'- **Total Objects**: {len(objects)}',
@@ -1334,9 +1942,11 @@ def generate_revision_list(db_object: DbObject, has_components: bool) -> str:
     labels = {id(revision): format_release_label(revision.release, has_components) if revision.release else ''
               for revision in db_object.revisions}
     label_width = max(len(label) for label in labels.values())
+    for link in db_object.predecessors:
+        lines.append(f'  {link.kind} {format_link_object(link, True)} ({format_link_location(link, has_components)})')
     for revision in db_object.revisions:
         change = revision.change
-        marker = '*' if revision is db_object.last_revision else ' '
+        marker = '*' if revision is db_object.last_revision and not db_object.moved else ' '
         line = f' {marker}{revision.number:>3}  '
         if label_width:
             line += f'{labels[id(revision)]:<{label_width}}  '
@@ -1346,9 +1956,27 @@ def generate_revision_list(db_object: DbObject, has_components: bool) -> str:
         if db_object.object_type in ROUTINE_TYPES:
             signature = format_signature(change.signature)
             line += '  (' + ('all overloads' if signature is None else signature) + ')'
+        name = get_revision_name(db_object, revision)
+        if name:
+            line += f'  as {name}'
+        if change.rename_to is not None:
+            new_name = change.rename_to
+            line += f'  -> {format_object_name(change.object_type, new_name.schema, new_name.object_name, new_name.table_name)}'
         lines.append(line)
     lines.append('  * = definition in effect')
+    for link in db_object.successors:
+        verb = 'continued as' if link.kind == CONTINUES_DIRECTIVE else 'replaced by'
+        lines.append(f'  {verb} {format_link_object(link, False)} ({format_link_location(link, has_components)})')
     return '\n'.join(lines)
+
+
+def format_link_location(link: ObjectLink, has_components: bool) -> str:
+    revision = link.revision
+    parts = [link.cause] if link.cause else []
+    if revision.release:
+        parts.append(format_release_label(revision.release, has_components))
+    parts.append(f'{revision.sql_file.file_name}:{revision.change.start_line}')
+    return ', '.join(parts)
 
 
 def get_revisions_by_release(index: ProjectIndex) -> Dict[int, List[Tuple[DbObject, ObjectRevision]]]:
@@ -1356,7 +1984,7 @@ def get_revisions_by_release(index: ProjectIndex) -> Dict[int, List[Tuple[DbObje
     revisions_by_release = {}
     for db_object in index.objects.values():
         for revision in db_object.revisions:
-            if revision.release:
+            if revision.release and revision.origin is None:
                 revisions_by_release.setdefault(id(revision.release), []).append((db_object, revision))
     for revisions in revisions_by_release.values():
         revisions.sort(key=lambda item: item[1].position)
@@ -1402,7 +2030,8 @@ def generate_change_list(index: ProjectIndex, point: str) -> str:
     elif point.startswith('@'):
         migration_number = parse_migration_point(point)
         changes = sorted(((db_object, revision) for db_object in index.objects.values()
-                          for revision in db_object.revisions if revision.sql_file.migration_number == migration_number),
+                          for revision in db_object.revisions
+                          if revision.sql_file.migration_number == migration_number and revision.origin is None),
                          key=lambda item: item[1].position)
         lines = [f'Migration {point[1:]}']
     else:
@@ -1481,6 +2110,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         index = extract_index(use_cache=not arguments.no_cache)
         objects = index.objects
+        is_report = not (arguments.versions or arguments.changes or arguments.list or arguments.show or arguments.diff)
+        print_warnings(index, in_full=is_report)
 
         if arguments.versions:
             print(generate_release_list(index))

@@ -4,7 +4,8 @@ VERSION TABLE
 CRITICAL: The prepareVersionTable operation generates documentation of all database
 objects found across migration and ad-hoc scripts. The same index lists, shows and
 compares the revisions of one object (extract-db-objects.py --list / --show / --diff),
-also between database versions (start_version_update / stop_version_update).
+also between database versions (start_version_update / stop_version_update) and across
+renames (ALTER ... RENAME TO, -- debee: directives).
 
 OVERVIEW
 --------
@@ -56,7 +57,10 @@ PARSING RULES
   - Routines tracked per overload: argument types normalized (names, defaults, typmods,
     function OUT args ignored; int/int4/integer etc. unified). "Definition in effect" =
     newest overload that still exists.
-  - Not tracked: types, domains, sequences, extensions, grants, ALTER FUNCTION, renames.
+  - Renames are read: RENAME TO / SET SCHEMA (table, view, matview, index, function,
+    procedure, trigger), ALTER SCHEMA RENAME TO. See RENAMES AND DIRECTIVES.
+  - Not tracked: types, domains, sequences, extensions, grants, other ALTER FUNCTION,
+    column renames (plain ALTER of the table).
 
 Object types: schema, table, view, materialized view, index, function, procedure, trigger
 Operations:   CREATE, CREATE_OR_REPLACE, ALTER (table/view/materialized view/index), DROP
@@ -77,7 +81,10 @@ Point P:
   @NNN             last revision as of migration NNN (all files numbered NNN)
   vX, vX:component last revision as of the end of version X; the component only when X
                    exists in several components (default component: main)
---diff default: definition in effect vs the revision before it (same overload for routines).
+--diff default: definition in effect vs the definition before it (same overload for routines,
+across renames; a DROP before a re-create is skipped).
+@NNN / vX follow the line of the definition in effect (its overload and the overloads it
+continues); when that line has nothing yet, the latest revision of any overload + a note.
 Both points the same revision: "No change: ..." and no diff.
 ALTER revisions are shown with the statements back to the last CREATE (table as of that point).
 
@@ -92,6 +99,34 @@ Positional (_version, _title, _description, _component / _version, _component) o
 stop ends at the next start of the same component; one never ended lasts to the last
 migration. A revision belongs to the innermost open version (the last one started).
 The function definitions themselves are not markers.
+
+RENAMES AND DIRECTIVES
+----------------------
+Read from the SQL: ALTER TABLE|VIEW|MATERIALIZED VIEW|INDEX x RENAME TO y / SET SCHEMA s,
+ALTER FUNCTION|PROCEDURE f(args) RENAME TO g / SET SCHEMA s, ALTER TRIGGER t ON tbl RENAME TO u,
+ALTER SCHEMA s RENAME TO s2 (moves all its objects). Triggers follow a renamed table; indexes
+follow it to another schema. The new name continues the old one: its history includes the
+revisions under the old name ("as app.item"), points reach back, a table is rebuilt back to its
+CREATE under the old name; the old name ends with "continued as ...". The same name reused
+later is the same object.
+
+Drop-and-create is described by directives: a "-- debee:" comment directly above the statement,
+or after it on its last line. Object = schema.name | name (file's schema) | schema.table.trigger,
+routines optionally with argument types: app.get_item(integer) (else the only/latest overload).
+  continues OBJ[, ...]     on CREATE  same object, new name or signature: histories merge
+  continued-by OBJ         on DROP    the same from the drop side (OBJ may exist or come later)
+  replaces OBJ[, ...]      on CREATE  a different object took over (merge): linked, not merged
+  replaced-by OBJ[, ...]   on DROP    the same from the old side (split)
+  ignore [reason]          any        leave the statement out (also a version call)
+Example:
+  drop function app.create_document(text);  -- debee:continued-by app.create_personal_document
+  -- debee:continues app.get_item(integer)
+  create function app.get_item(_id integer, _name text) ...
+Mistakes (unknown directive, wrong statement, unknown object) are warnings, never guessed:
+prepareVersionTable prints "Warning: file:line: ...", the other commands their count.
+JSON: per object "continues" / "replaces" / "continued_by" / "replaced_by" lists
+({object, cause, file, line, version}; cause = directive | rename | table rename | schema rename),
+per update "name" (when made under another name) and "renamed_to".
 
 The index stores pointers (file, start_line, end_line); SQL is cut from the files on demand.
 --diff writes two temp files (<temp>/debee-diff/, removed after a day) and starts DBDIFFTOOL

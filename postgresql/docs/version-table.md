@@ -1,6 +1,6 @@
 # Version Table
 
-The `prepareVersionTable` operation generates documentation of all database objects found across your migration and ad-hoc scripts. The same index lets you list, show and compare the revisions of one object — a function as it was in version 9 against version 23, a table's CREATE plus its ALTERs — in your own diff tool.
+The `prepareVersionTable` operation generates documentation of all database objects found across your migration and ad-hoc scripts. The same index lets you list, show and compare the revisions of one object — a function as it was in version 9 against version 23, a table's CREATE plus its ALTERs — in your own diff tool, also across renames.
 
 ## Overview
 
@@ -50,7 +50,7 @@ DBVERSIONTABLEFORMATS=html;json;md;csv
 Schemas, tables, views, materialized views, indexes, functions, procedures, triggers.
 
 ### Operations
-CREATE, CREATE OR REPLACE, ALTER (tables, views, materialized views, indexes), DROP (including `IF EXISTS` and lists: `drop table a, b`).
+CREATE, CREATE OR REPLACE, ALTER (tables, views, materialized views, indexes), DROP (including `IF EXISTS` and lists: `drop table a, b`), and renames: `RENAME TO` / `SET SCHEMA` of tables, views, materialized views, indexes, functions, procedures and triggers, `ALTER SCHEMA ... RENAME TO` (see [Renames and directives](#renames-and-directives)).
 
 ### How statements are read
 - Comments (`--`, nested `/* */`), string literals, quoted identifiers and psql backslash commands are understood, so commented-out SQL and text inside strings never count.
@@ -65,11 +65,12 @@ CREATE, CREATE OR REPLACE, ALTER (tables, views, materialized views, indexes), D
 - Schema, object name, type (and the table, for triggers)
 - The definition in effect: file, start and end line, operation, source (migration / ad-hoc)
 - Every revision (change): file, start and end line, operation, source, its [version](#versions), and for routines the argument types
+- The objects it continues or replaces, and the ones that continue or replace it
 
 **Functions and procedures are tracked per overload.** Their argument types are normalized (names, defaults, typmods and function `OUT` arguments ignored; `int` / `int4` / `integer` and similar aliases unified), so dropping one overload doesn't hide the others: the definition in effect is the newest overload that still exists.
 
 ### Not tracked
-Types, domains, sequences, extensions, grants, `alter function`, and renames (`alter table ... rename to` is recorded as an ALTER of the old name).
+Types, domains, sequences, extensions, grants, `alter function` other than a rename, column renames (an ordinary ALTER of the table). Indexes and triggers dropped together with their table stay listed.
 
 ## Comparing an Object Over Time
 
@@ -110,7 +111,9 @@ A **revision** is one change of one object; a **version** is a release of your d
 | `v9` | the last revision as of the end of version 9 |
 | `v1.1:keen_auth_permissions` | the same, for a version that exists in several components |
 
-Without `--from` / `--to`, `--diff` compares the definition in effect with the revision before it — for a function, the revision before it **of the same overload**. When both points are the same revision (nothing changed between `v9` and `v12`), `--diff` says so instead of opening the tool.
+Without `--from` / `--to`, `--diff` compares the definition in effect with the definition before it — for a function, the one before it **of the same overload**, across renames; a DROP before a re-create is skipped. When both points are the same revision (nothing changed between `v9` and `v12`), `--diff` says so instead of opening the tool.
+
+`@NNN` and `vX` follow the line of the definition in effect: for a function its overload (and the overloads it [continues](#renames-and-directives)), so a change to another overload doesn't count. When that line has nothing yet at the point, the latest revision of any overload is used, with a note.
 
 **Tables:** a revision that is an ALTER is shown together with the statements it builds on, back to the last CREATE, so `--show auth.user_info --at @040` reads as the table's definition at that point and a diff shows the ALTERs added in between.
 
@@ -136,6 +139,52 @@ $ python extract-db-objects.py --versions
   v22   16 changes   076_update_script_v22.sql:7 .. 077_update_script_v23.sql:18 (ended by the next start, no stop)  "Per-tenant branded email templates"
   v23   1 change     077_update_script_v23.sql:18-223  "Performance fix for stage.process_imported_ad_objects"
 ```
+
+### Renames and directives
+
+An object keeps its history when it is renamed. These are read from the SQL, no marker needed:
+
+- `alter table|view|materialized view|index ... rename to new` and `... set schema s`
+- `alter function|procedure name(args) rename to new` / `set schema s`
+- `alter trigger t on table rename to new`
+- `alter schema s rename to s2`: every object of the schema moves
+- triggers follow their table when it is renamed or moved; indexes follow it to another schema
+
+The new name continues the old one: `--list` shows the revisions made under the old name (`as app.item`), points like `v3` reach back across the rename, and a table is shown back to its CREATE under the old name. The old name ends with `continued as ...`. A name used again later (the old table renamed to `item_old`, a new `item` created) is the same object, as with any drop and create.
+
+When the change is a drop and a create, say how they relate with a **directive**: a `-- debee:` comment directly above the statement, or after it on its last line.
+
+```sql
+-- the same object under a new name or signature: the histories merge
+drop function app.create_document(text);  -- debee:continued-by app.create_personal_document
+create function app.create_personal_document(_title text, _owner_id uuid) ...
+
+-- debee:continues app.get_item(integer)
+create function app.get_item(_id integer, _name text) ...      -- a new overload carries on the old one
+
+-- a different object took over: linked, the histories stay apart
+-- debee:replaces app.document_tag, app.document_category
+create table app.document_label (...);
+
+drop function app.create_document(text);  -- debee:replaced-by app.create_entity
+
+-- debee:ignore scratch table for the data copy
+create table app.scratch (...);
+```
+
+| Directive | On | Means |
+|-----------|----|-------|
+| `continues <object>[, ...]` | CREATE | This object carries on `<object>`: its revisions are part of this one's history. |
+| `continued-by <object>` | DROP | The same, written on the drop. The object may exist already or be created later. |
+| `replaces <object>[, ...]` | CREATE | This object took over from `<object>` (one or several merged into it). Linked, not merged. |
+| `replaced-by <object>[, ...]` | DROP | The same from the old side (also one object split into several). |
+| `ignore` | any statement | Leave the statement out (text after it is a comment for the reader). Also works on a version call. |
+
+- Objects are written as in SQL: `schema.name`, `name` (the file's current schema), `schema.table.trigger`; a routine may add its argument types, `app.get_item(integer)` — without them, its only (or latest) overload.
+- One side is enough: `continues` on the CREATE or `continued-by` on the DROP.
+- `--list` shows the links (`continues app.create_document(text) (v3, 004_v3.sql:2)`, `replaced by app.document_label (...)`), the JSON report has `continues`, `replaces`, `continued_by`, `replaced_by` per object and per update `name` (the name it was made under) and `renamed_to`.
+- `--show` of an object at a point before the object it `replaces` was taken over says which object to look at instead.
+- Mistakes are warnings, never guesses: an unknown directive, one on the wrong statement, an object that doesn't exist. `prepareVersionTable` prints them (`Warning: 005_v4.sql:10: unknown directive debee:renamed-from`); the other commands print their count.
 
 ### Diff tool
 
