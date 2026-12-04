@@ -24,7 +24,7 @@ All three implementations support every operation and produce identical results.
 | Orchestrator | Windows | Linux | macOS | WSL |
 |-------------|---------|-------|-------|-----|
 | `debee.ps1` | Native | PowerShell Core | PowerShell Core | PowerShell Core |
-| `debee.sh` | WSL only | Native | Native | Native |
+| `debee.sh` | Git Bash or WSL | Native | Native | Native |
 | `debee.py` | Native | Native | Native | Native |
 
 ### Runtime Requirements
@@ -32,7 +32,7 @@ All three implementations support every operation and produce identical results.
 | Orchestrator | Runtime |
 |-------------|---------|
 | `debee.ps1` | PowerShell 5.1+ (Windows) or PowerShell Core 6.0+ |
-| `debee.sh` | Bash 4.3+ |
+| `debee.sh` | Bash 4.3+, and Python 3 for `runTests`, `prepareVersionTable` and `updateDebee` |
 | `debee.py` | Python 3.7+ |
 
 All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) and Python 3.7+ (for `extract-db-objects.py` used by `prepareVersionTable`).
@@ -147,7 +147,7 @@ These flags behave identically across all three implementations:
 | `-q`, `--silent` | `-Silent`, `-q` | Suppress orchestration messages (env load, banners, progress). Errors and psql output remain. |
 | `-y`, `--yes` | `-Yes`, `-y` | Skip the `DBPRODENVIRONMENT` confirmation prompt (for CI/automation). |
 | `--test-verbose` | `-TestVerbose` | Show all test output, including PASS lines (see [Testing](testing.md)). |
-| `-V`, `--version` | `-Version`, `-V` | Print the orchestrator version (`1.1.2`) and exit. |
+| `-V`, `--version` | `-Version`, `-V` | Print the orchestrator version (e.g. `1.5.0`) and exit. |
 | `-h`, `--help` | `-Help`, `-h`, `-?` | Show the help screen and exit. |
 | `--llm` | `-Llm` | Print a single self-contained CLI reference designed to be pasted into an LLM/AI assistant, then exit. |
 

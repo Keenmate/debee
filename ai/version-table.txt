@@ -37,7 +37,7 @@ FILES, IN RUN ORDER
 -------------------
   1. NNN_*.sql migrations (by number)
   2. 9N_*.sql post-update scripts (e.g. 99_fix_permissions.sql): after every migration
-  3. 999-examples.sql
+  3. 999-examples.sql (example file of a project template, runs after the migrations)
   4. every .sql under DBADHOCDIRECTORY, recursively, by path (reported as a relative path)
 
 PARSING RULES
@@ -70,13 +70,14 @@ COMPARING AN OBJECT OVER TIME
 -----------------------------
 Run from the project folder:
   python extract-db-objects.py --list auth.get_user                 (revisions, with their version)
-  python extract-db-objects.py --show auth.get_user [--at P]        (default -1)
+  python extract-db-objects.py --show auth.get_user [--at P]        (default -1 = latest revision)
   python extract-db-objects.py --diff auth.get_user [--from P] [--to P]
   python extract-db-objects.py --versions                           (all versions)
   python extract-db-objects.py --changes v23                        (objects changed by v23; or @NNN)
 
 Object: schema.name, name (if unique), schema.table.trigger; --type TYPE when ambiguous.
-Revision = one change of one object. Version = a database release (see VERSIONS).
+Terms: revision = one change of one object (one entry of all_updates in the report);
+version = one start_version_update .. stop_version_update block (see VERSIONS).
 Point P:
   N / -N           revision N (1-based) / from the end
   @NNN             last revision as of migration NNN (all files numbered NNN)
@@ -118,7 +119,8 @@ routines optionally with argument types: app.get_item(integer) (else the only/la
 OUT arguments count for procedures (app.load(out int)), not for functions.
   continues OBJ[, ...]     on CREATE  same object, new name or signature: histories merge
   continued-by OBJ         on DROP    the same from the drop side (OBJ may exist or come later)
-  replaces OBJ[, ...]      on CREATE  a different object took over (merge): linked, not merged
+  replaces OBJ[, ...]      on CREATE  one or several objects folded into this one: linked,
+                                      histories stay apart
   replaced-by OBJ[, ...]   on DROP    the same from the old side (split)
   ignore [reason]          any        leave the statement out (also a version call)
 Example:
@@ -139,6 +141,8 @@ DBDIFFTOOL is read from the environment, .debee.env, debee.env. Placeholders: {l
   WinMerge:  "C:\Program Files\WinMerge\WinMergeU.exe" /e /u /dl {left_title} /dr {right_title} {left} {right}
   VS Code:   code --diff {left} {right}
   Meld:      meld {left} {right}
+  Beyond Compare: bcompare {left} {right} /lefttitle={left_title} /righttitle={right_title}
+  KDiff3:    kdiff3 {left} {right} --L1 {left_title} --L2 {right_title}
 
 CACHE
 -----
@@ -180,7 +184,8 @@ table without it).
 AD-HOC SCRIPT TRACKING
 -----------------------
 When DBADHOCDIRECTORY is configured:
-  - Dedicated "Source" column: "Migration" vs "Ad-hoc"
+  - JSON last_update_source, CSV LastUpdateSource + (migration)/(ad-hoc) per update;
+    Markdown and the dashboard: separate migration / ad-hoc update columns
   - Ad-hoc files reported by relative path
   - All output formats support source classification
   - No naming convention required; any .sql file in the directory, recursively

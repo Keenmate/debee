@@ -2136,6 +2136,7 @@ ENVIRONMENT VARIABLES
     DBVERSIONTABLEOUTPUTFOLDER  Output directory (default .)
     DBVERSIONTABLEFILENAME      Base output filename (default db-objects)
     DBDIFFTOOL                  Diff tool for --diff, placeholders {left} {right} {left_title} {right_title}
+    DBADHOCDIRECTORY            Folder of ad-hoc .sql scripts (any name, recursively) the report tracks too
   Tooling / safety:
     DBPSQLFILE            psql binary/path (default psql)
     DBPGRESTOREFILE       pg_restore binary/path (default pg_restore)

@@ -17,8 +17,8 @@ It downloads `debee-X.Y.Z.zip`, checks its SHA-256, lists what it will change an
 ```
 debee 1.5.0 -> 1.6.0
   update  debee.ps1
+  add     debee/release-notes/1.6.0.md
   update  extract-db-objects.py
-  add     debee/docs/updating.md
 Type "yes" to update (anything else aborts): yes
 Updated debee to 1.6.0 (3 files)
 Copies of the replaced files: .debee/backup/1.5.0-20261204153012
@@ -70,7 +70,9 @@ DEBEESCRIPTS=ps1
 DEBEEFEATURES=AI:off;VERSIONTABLE:off
 ```
 
-Names are not case-sensitive. An unknown script or feature stops `updateDebee` with an error. When the running
+Names are not case-sensitive; `on` / `true` / `1` / `yes` and `off` / `false` / `0` / `no` are accepted. An
+unknown script or feature stops `updateDebee` with an error. The settings come from the env file the run loads
+(`debee.env`, or `debee.<name>.env` with `-e` / `-Environment`, plus its local override). When the running
 script is one of the files to remove (`debee.sh -o updateDebee` with `DEBEESCRIPTS=ps1`), it says so in a warning
 and removes itself.
 
@@ -101,20 +103,36 @@ debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations 
 
 The line goes to stderr, so it doesn't end up in captured output. The check never installs anything, has a
 2-second network timeout and stays silent when it can't reach the source. It is skipped with `-q` / `--silent`,
-when the `CI` environment variable is set, and with `DEBEEUPDATECHECK=false` in `debee.env`. The time of the
-last check is in `.debee/update-check.json`.
+when the `CI` environment variable is set (to any value), and with `DEBEEUPDATECHECK=false` in `debee.env`.
+The time of the last check is in `.debee/update-check.json`.
 
 ## Release source
 
 `DEBEEUPDATEURL` points to another source: a URL with GitHub's release paths, or a local folder (a mirror, an
-offline network). Either has `latest/download/debee.json` and `download/vX.Y.Z/debee.json`, `debee-X.Y.Z.zip`;
-`.github/scripts/package-release.py` in the debee repository builds that structure.
+offline network). Either needs exactly this tree:
+
+```
+latest/download/debee.json           the latest release: {"version", "zip", "sha256"}
+download/v1.6.0/debee.json           one per release
+download/v1.6.0/debee-1.6.0.zip
+```
+
+A mirror copies these assets from the GitHub releases (`debee.json` and `debee-X.Y.Z.zip` of each version, plus
+the latest `debee.json`); `.github/scripts/package-release.py` in the debee repository builds the same tree.
 
 The SHA-256 in `debee.json` shows that the zip arrived complete and is the one the source describes. It is not
 a signature: it comes from the same source as the zip, so use a source you trust.
 
 ## Upgrading from 1.4.x or older
 
-Those versions have no `updateDebee`. Copy the scripts from the 1.5.0 zip once; from then on `updateDebee` works.
+Those versions have no `updateDebee`. Once, by hand:
+
+1. Unpack the whole 1.5.0 zip into the project folder (or copy its scripts, `extract-db-objects.py` and the
+   `debee/` folder). It brings `debee/manifest.json`, so from then on `updateDebee` knows what it installed.
+2. Set `DEBEESCRIPTS` / `DEBEEFEATURES` in `debee.env` if you don't want everything; the next `updateDebee`
+   removes what they leave out.
+3. A customised `debee/version_table_template.html`: keep a copy before unpacking, the zip contains the
+   template and overwrites it. From then on `updateDebee` notices local changes and stops instead.
+
 If you unpacked an older zip into the project, its `ai/`, `postgresql/`, `release-notes/` and root `README.md` are
 not used by debee and can be deleted (check first that they are not your own).

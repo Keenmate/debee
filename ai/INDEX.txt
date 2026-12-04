@@ -40,7 +40,6 @@ CSV output → version-table.txt
 D
 -
 Database isolation → testing.txt
-Diff tool / comparing an object over time → version-table.txt
 DBADHOCDIRECTORY → configuration.txt, operations.txt, version-table.txt
 DBBACKUPFILE → configuration.txt, operations.txt
 DBBACKUPTYPE → configuration.txt, operations.txt
@@ -48,7 +47,6 @@ DBCONNECTDB → configuration.txt
 DBCREATEONRESTORE → configuration.txt
 DBDESTDB → configuration.txt
 DBDIFFTOOL → configuration.txt, version-table.txt
-debee: directives (continues, continued-by, replaces, replaced-by, ignore) → version-table.txt
 DBPGRESTOREFILE → configuration.txt
 DBPOSTUPDATESCRIPTS → configuration.txt, operations.txt
 DBPREUPDATESCRIPTS → configuration.txt, operations.txt
@@ -63,6 +61,14 @@ DBVERSIONTABLEFORMATS → configuration.txt, version-table.txt
 DBVERSIONTABLEOUTPUTFOLDER → configuration.txt, version-table.txt
 debee.env → configuration.txt
 .debee.env → configuration.txt
+debee/ folder, debee/manifest.json (installed release) → updating.txt
+.debee/ folder (parse cache, update check, backups) → updating.txt, version-table.txt
+debee: directives (continues, continued-by, replaces, replaced-by, ignore) → version-table.txt
+DEBEEFEATURES → updating.txt, configuration.txt
+DEBEESCRIPTS → updating.txt, configuration.txt
+DEBEEUPDATECHECK → updating.txt, configuration.txt
+DEBEEUPDATEURL → updating.txt, configuration.txt
+Diff tool / comparing an object over time → version-table.txt
 
 E
 -
@@ -76,6 +82,7 @@ F
 File naming → operations.txt
 Filtering (tests) → testing.txt
 Filtering (HTML dashboard) → version-table.txt
+--force, -Force (updateDebee) → updating.txt, cross-platform.txt
 fullService → operations.txt
 
 H
@@ -99,8 +106,8 @@ LLM reference → cross-platform.txt
 M
 -
 Main phase → testing.txt
-Manifest (test.json) → testing.txt
-Manifest (tests.json) → testing.txt
+Manifest of a release (debee/manifest.json) → updating.txt
+Manifest of a test suite (test.json, tests.json) → testing.txt
 Markdown output → version-table.txt
 Migration files → operations.txt
 Migration range → operations.txt, configuration.txt
@@ -134,6 +141,7 @@ Python → cross-platform.txt
 
 R
 -
+Release zip layout → updating.txt
 recreateDatabase → operations.txt
 restoreDatabase → operations.txt
 runTests → testing.txt
@@ -153,6 +161,7 @@ T
 test.json → testing.txt
 tests.json → testing.txt
 --test-filter → testing.txt, cross-platform.txt
+--to-version, -ToVersion → updating.txt, cross-platform.txt
 Test ordering → testing.txt
 --test-verbose → cross-platform.txt, testing.txt
 Transaction isolation → testing.txt
@@ -160,6 +169,9 @@ Transaction isolation → testing.txt
 U
 -
 updateDatabase → operations.txt
+updateDebee → updating.txt, operations.txt
+Update check (debee X is available) → updating.txt
+Upgrading debee → updating.txt
 
 V
 -
@@ -214,6 +226,15 @@ A: → version-table.txt
 
 Q: How do I compare a function between two versions / migrations?
 A: → version-table.txt (extract-db-objects.py --diff OBJECT --from v9 --to v23)
+
+Q: How do I update debee itself?
+A: → updating.txt (.\debee.ps1 -Operations updateDebee, ./debee.sh -o updateDebee)
+
+Q: How do I keep only some scripts or leave out the AI files / version table?
+A: → updating.txt (DEBEESCRIPTS=ps1, DEBEEFEATURES=AI:off;VERSIONTABLE:off)
+
+Q: How do I turn off the "debee X is available" line?
+A: → updating.txt (DEBEEUPDATECHECK=false; also off with -q and in CI)
 
 Q: I dropped a function and created it under a new name; how do I keep its history?
 A: → version-table.txt (-- debee:continued-by new_name on the DROP, or -- debee:continues

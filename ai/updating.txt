@@ -25,7 +25,7 @@ debee/ai/  debee/docs/  debee/README.md  debee/CHANGELOG.md  debee/release-notes
 SETTINGS (debee.env)
 --------------------
 DEBEESCRIPTS       ps1;sh;py - orchestrators to keep. Default: the ones in the folder (else the running one)
-DEBEEFEATURES      NAME:on|off;...  default all on, names case-insensitive
+DEBEEFEATURES      NAME:on|off;...  default all on, names case-insensitive, on/true/1/yes, off/false/0/no
                      AI            debee/ai/
                      VERSIONTABLE  extract-db-objects.py, debee/version_table_template.html;
                                    off also makes prepareVersionTable fail
@@ -52,9 +52,16 @@ UPDATE CHECK
 At most once a day (.debee/update-check.json), one line:
   debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
 Printed on stderr. 2-second network timeout, silent on failure, never installs. Skipped with
--q/--silent, CI set, DEBEEUPDATECHECK=false.
+-q/--silent, CI set (any value), DEBEEUPDATECHECK=false.
+Settings come from the env files of the run (-e NAME picks debee.NAME.env).
 
 FROM 1.4.x OR OLDER
 -------------------
-No updateDebee there: copy the scripts from the 1.5.0 zip once. Leftovers of an old zip unpacked into
-the project (ai/, postgresql/, release-notes/, root README.md) are not used by debee.
+No updateDebee there. Once: unpack the whole 1.5.0 zip into the project (or copy the scripts,
+extract-db-objects.py and debee/), so debee/manifest.json exists; then set DEBEESCRIPTS /
+DEBEEFEATURES. Copy a customised debee/version_table_template.html first (the zip overwrites
+it; later updates stop on local changes instead). Leftovers of an
+old zip unpacked into the project (ai/, postgresql/, release-notes/, root README.md) are not used.
+
+Release source tree (DEBEEUPDATEURL, GitHub or a mirror / local folder):
+  latest/download/debee.json, download/vX/debee.json, download/vX/debee-X.zip

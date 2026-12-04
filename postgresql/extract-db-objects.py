@@ -2127,7 +2127,7 @@ def parse_arguments(argv: Optional[List[str]]) -> argparse.Namespace:
     parser.add_argument('--type', choices=[object_type.value for object_type in ObjectType],
                         help='object type, when a name is ambiguous')
     parser.add_argument('--at', metavar='POINT', default='-1', help='point for --show (default: -1 = latest revision)')
-    parser.add_argument('--from', metavar='POINT', dest='from_point', help='older point for --diff (default: the revision before --to)')
+    parser.add_argument('--from', metavar='POINT', dest='from_point', help='older point for --diff (default: the definition before --to in its line)')
     parser.add_argument('--to', metavar='POINT', dest='to_point', help='newer point for --diff (default: -1 = latest revision)')
     parser.add_argument('--tool', help=f'diff tool command (overrides {DIFF_TOOL_VARIABLE})')
     parser.add_argument('--no-cache', action='store_true', help=f'parse every file, ignore {CACHE_DIRECTORY / CACHE_FILE_NAME}')

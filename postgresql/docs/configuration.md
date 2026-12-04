@@ -173,10 +173,9 @@ project/
 ├── backups/
 │   └── production.dump          # Your database backup
 │
-├── migrations/
-│   ├── 001_initial_schema.sql   # Your migrations
-│   ├── 002_add_users.sql
-│   └── 003_add_indexes.sql
+├── 001_initial_schema.sql       # Your migrations, next to the scripts
+├── 002_add_users.sql
+├── 003_add_indexes.sql
 │
 ├── hooks/
 │   ├── pre_update.sql           # Your pre-update logic

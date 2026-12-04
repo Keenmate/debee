@@ -43,7 +43,7 @@ DBVERSIONTABLEFORMATS=html;json;md;csv
 ### Files, in run order
 1. Migrations `NNN_*.sql` (by number)
 2. Post-update scripts `9N_*.sql` (e.g. `99_fix_permissions.sql`) — they run after every migration
-3. `999-examples.sql`
+3. `999-examples.sql` (the example file of a project template; it runs after the migrations)
 4. Every `.sql` file under `DBADHOCDIRECTORY`, recursively, by path
 
 ### Object types
@@ -78,7 +78,7 @@ The index points into your files instead of copying the SQL: a revision is shown
 
 ```bash
 python extract-db-objects.py --list auth.get_user          # every revision, with version, file:lines and signature
-python extract-db-objects.py --show auth.get_user          # SQL of the definition in effect
+python extract-db-objects.py --show auth.get_user          # SQL of the latest revision (--at -1)
 python extract-db-objects.py --show auth.user_info --at v9 # the table as of the end of version 9
 python extract-db-objects.py --diff auth.get_user          # the definition in effect vs the revision before it
 python extract-db-objects.py --diff auth.get_user --from v9 --to v23
@@ -247,7 +247,7 @@ The HTML output is generated from `debee/version_table_template.html` (relative 
 
 When `DBADHOCDIRECTORY` is configured, objects modified by ad-hoc scripts are tracked alongside migration changes:
 
-- A dedicated "Source" column distinguishes "Migration" vs "Ad-hoc" entries
+- JSON (`last_update_source`) and CSV (`LastUpdateSource`, and `(migration)` / `(ad-hoc)` on every update) give the source of each change; Markdown and the dashboard list migration and ad-hoc updates in separate columns
 - Ad-hoc files are reported by their path relative to the project folder (`ad-hoc-scripts/2026/fix.sql`)
 - All formats support source classification
 - No naming convention required for ad-hoc files — any `.sql` file is processed

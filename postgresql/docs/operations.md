@@ -171,10 +171,12 @@ Set `DBPRODENVIRONMENT=true` in an environment file (e.g. `debee.prod.env`) to m
 ```
 
 The confirmation banner prints regardless of `--silent`/`-q` — it is a safety gate, not orchestration chatter.
+`updateDebee` doesn't ask it: it changes debee's own files, not the database, and asks before it changes them.
 
 ## Silent Mode
 
-Pass `-q`/`--silent` (or `-Silent`/`-q` in PowerShell) to suppress orchestration scaffolding — env-file load messages, operation banners, and progress lines. Warnings, errors, and `psql`/`pg_restore` output remain visible, so piping `execSql --sql "..."` results no longer needs `2>/dev/null` tricks.
+Pass `-q`/`--silent` (or `-Silent`/`-q` in PowerShell) to suppress orchestration scaffolding — env-file load messages, operation banners, and progress lines. Warnings, errors, and `psql`/`pg_restore` output remain visible, so piping `execSql --sql "..."` results no longer needs `2>/dev/null` tricks. Silent mode also skips the daily "debee X is available" line
+(see [Updating](updating.md)).
 
 ```bash
 ./debee.sh -o execSql --sql "SELECT version();" --silent

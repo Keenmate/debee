@@ -156,6 +156,7 @@ debee then prints a summary (host, port, user, target DB, operations, SQL/migrat
 and requires you to type 'yes' (case-insensitive) before ANY operation runs.
 Bypass for CI/automation with -y/--yes (or -Yes in PowerShell).
 The banner prints even under --silent — it is a safety gate, not orchestration chatter.
+updateDebee is exempt: it changes debee's own files and asks before it does.
 
   ./debee.sh -e prod -o fullService          # prompts for confirmation
   ./debee.sh -e prod -o fullService --yes    # bypasses the prompt
@@ -165,5 +166,6 @@ SILENT MODE
 -q/--silent (-Silent/-q in PowerShell) suppresses orchestration scaffolding —
 env-file load messages, operation banners, progress lines. Warnings, errors, and
 psql/pg_restore output remain, so execSql output pipes cleanly without 2>/dev/null.
+Also skips the daily update check line (→ updating.txt).
 
   ./debee.sh -o execSql --sql "SELECT version();" --silent

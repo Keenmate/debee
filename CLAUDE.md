@@ -11,9 +11,14 @@ debee/
 │   ├── debee.sh         # Bash orchestrator (Linux/macOS)
 │   ├── debee.py         # Python orchestrator (cross-platform)
 │   ├── extract-db-objects.py  # Database object extractor
-│   ├── version_table_template.html  # HTML dashboard template
+│   ├── docs/            # User docs (configuration, operations, testing, version-table, cross-platform, updating)
+│   ├── tests/           # Example runTests tests
 │   ├── CHANGELOG.md     # Version history
 │   └── README.md        # Documentation
+├── debee/version_table_template.html  # HTML dashboard template (same path in a project)
+├── ai/                   # Context files for AI assistants (ship in the zip as debee/ai/)
+├── release-notes/        # Upgrade guide per release
+└── .github/              # release workflow, check-release.sh, package-release.py (builds the zip)
 ```
 
 ## Key Concepts
@@ -40,6 +45,7 @@ Examples:
 - `execSql` - Execute a SQL file, inline SQL, or open interactive psql
 - `runTests` - Run SQL test files and suites
 - `fullService` - Run all operations in sequence
+- `updateDebee` - Update debee itself in the project folder from its releases (runs on its own)
 
 ### Environment Configuration
 Uses `.env` files for configuration:
@@ -51,6 +57,7 @@ Key variables:
 - `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD` - PostgreSQL connection
 - `DBDESTDB` - Target database name
 - `DBUPDATESTARTNUMBER`, `DBUPDATEENDNUMBER` - Migration range
+- `DEBEESCRIPTS`, `DEBEEFEATURES`, `DEBEEUPDATECHECK`, `DEBEEUPDATEURL` - updateDebee and the daily update check
 
 ## Common Tasks
 
@@ -83,7 +90,9 @@ Add or extend a scenario for every behavior change; use `"since"` for features o
 `known_issue` (per implementation) for bugs that are recorded but not fixed yet.
 
 Keep in sync across `debee.ps1`, `debee.sh`, `debee.py`: the `--llm` text and the embedded
-`DEBEE_TEST_HELPERS_SQL` must stay byte-identical.
+`DEBEE_TEST_HELPERS_SQL` must stay byte-identical. `DEBEE_UPDATER_PY` (updateDebee and the update
+check) is byte-identical in `debee.py` and `debee.sh`; `debee.ps1` has a native port (the `*-Debee*`
+functions) that must make the same decisions and print the same messages.
 
 ## Releasing
 `/publish [patch|minor|major|X.Y.Z]` (`.claude/commands/publish.md`) runs the whole flow below,

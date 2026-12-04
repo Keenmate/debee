@@ -19,6 +19,7 @@ See the [PostgreSQL README](postgresql/README.md) for features, quick start, and
 | [Testing](postgresql/docs/testing.md) | Test runner, suites, isolation modes, shared setup |
 | [Version Table](postgresql/docs/version-table.md) | Database object tracking, output formats, HTML dashboard |
 | [Cross-Platform](postgresql/docs/cross-platform.md) | CLI reference for ps1/sh/py, platform guidance |
+| [Updating](postgresql/docs/updating.md) | `updateDebee`, release layout, `DEBEESCRIPTS` / `DEBEEFEATURES`, update check |
 | [Changelog](postgresql/CHANGELOG.md) | Version history and migration notes |
 
 #### Quick Usage
@@ -45,6 +46,11 @@ Interactive dashboard for exploring database objects across migrations. See [Ver
 ```
 debee/
 ├── README.md                              # This file
+├── ai/                                    # Context files for AI assistants
+├── debee/
+│   └── version_table_template.html        # HTML dashboard template
+├── release-notes/                         # Upgrade guide per release
+├── .github/                               # Release workflow and packaging script
 └── postgresql/                            # PostgreSQL tools
     ├── README.md                          # PostgreSQL overview & quick start
     ├── CHANGELOG.md                       # Version history
@@ -52,13 +58,14 @@ debee/
     ├── debee.sh                           # Bash orchestrator
     ├── debee.py                           # Python orchestrator
     ├── extract-db-objects.py              # Database object extractor
-    ├── version_table_template.html        # HTML dashboard template
+    ├── tests/                             # Example runTests tests
     └── docs/
         ├── configuration.md              # Environment & variables
         ├── operations.md                 # Operations reference
         ├── testing.md                    # Test framework
         ├── version-table.md              # Object tracking & formats
-        └── cross-platform.md            # CLI reference & platform guide
+        ├── cross-platform.md             # CLI reference & platform guide
+        └── updating.md                   # updateDebee and releases
 ```
 
 ## Future Database Support
@@ -77,7 +84,8 @@ debee/
 
 - PostgreSQL client tools (`psql`, `pg_restore`)
 - One of: PowerShell 5.1+, Bash 4.3+, or Python 3.7+
-- Python 3.7+ (for `extract-db-objects.py`, standard library only)
+- Python 3.7+ (for `extract-db-objects.py`, standard library only; `debee.sh` also needs it for `runTests`,
+  `prepareVersionTable` and `updateDebee`)
 
 ## Releases
 

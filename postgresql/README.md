@@ -39,6 +39,10 @@ Debee **does** read configuration, execute your SQL scripts in order, call Postg
 
 ## Quick Start
 
+**0. Install:** unpack `debee-<version>.zip` from the [releases](https://github.com/KeenMate/debee/releases)
+into the project folder (the scripts land next to your migrations, everything else in `debee/`). Later,
+`updateDebee` installs new releases ([Updating](docs/updating.md)).
+
 **1. Create a configuration file:**
 
 ```bash
@@ -77,7 +81,7 @@ python debee.py -o updateDatabase
 | Orchestrator | Platform | Runtime Required |
 |-------------|----------|------------------|
 | `debee.ps1` | Windows, Linux*, macOS* | PowerShell 5.1+ or Core 6.0+ |
-| `debee.sh`  | Linux, macOS, WSL | Bash 4.3+ |
+| `debee.sh`  | Linux, macOS, Git Bash, WSL | Bash 4.3+ (Python 3 for `runTests`, `prepareVersionTable`, `updateDebee`) |
 | `debee.py`  | Windows, Linux, macOS | Python 3.7+ |
 
 \* With PowerShell Core installed
