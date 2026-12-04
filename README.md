@@ -76,8 +76,14 @@ debee/
 ## Requirements
 
 - PostgreSQL client tools (`psql`, `pg_restore`)
-- One of: PowerShell 5.1+, Bash 4.0+, or Python 3.6+
-- Python 3.6+ (for `extract-db-objects.py`, standard library only)
+- One of: PowerShell 5.1+, Bash 4.3+, or Python 3.7+
+- Python 3.7+ (for `extract-db-objects.py`, standard library only)
+
+## Releases
+
+Download `debee-<version>.zip` from [GitHub Releases](https://github.com/KeenMate/debee/releases).
+Each release has an upgrade guide in [`release-notes/`](release-notes/); the full history is in the
+[CHANGELOG](postgresql/CHANGELOG.md).
 
 ## Security Notes
 

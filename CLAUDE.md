@@ -84,3 +84,16 @@ Add or extend a scenario for every behavior change; use `"since"` for features o
 
 Keep in sync across `debee.ps1`, `debee.sh`, `debee.py`: the `--llm` text and the embedded
 `DEBEE_TEST_HELPERS_SQL` must stay byte-identical.
+
+## Releasing
+`/publish [patch|minor|major|X.Y.Z]` (`.claude/commands/publish.md`) runs the whole flow below,
+including the push; with no argument it ships the version already in the scripts.
+1. Bump the version in all three scripts (`__version__`, `DEBEE_VERSION`, `$DebeeVersion`) and add
+   the `## [X.Y.Z] - YYYY-MM-DD` section to `postgresql/CHANGELOG.md`.
+2. Write `release-notes/X.Y.Z.md` from `.github/release-notes-template.md` (the upgrade guide:
+   baseline = last tagged version, checklist per audience, before → now). Required for minor,
+   major and pre-releases; a patch with only Fixed / Internal entries may skip it.
+3. `bash .github/scripts/check-release.sh X.Y.Z` and `python ../debee-database/check.py` must pass.
+4. Commit, tag `vX.Y.Z`, push the tag. `.github/workflows/release.yml` reruns the check, builds
+   `debee-X.Y.Z.zip` + `.sha256` and publishes the GitHub release with the notes as its text
+   (a `-` in the tag marks a pre-release).

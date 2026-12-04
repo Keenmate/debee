@@ -627,7 +627,7 @@ class DebeeOrchestrator:
                 continue
 
         if not python_cmd:
-            self.print_error("Python not found. Please install Python 3.6+")
+            self.print_error("Python not found. Please install Python 3.7+")
             return False
 
         generated_files = []

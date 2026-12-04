@@ -1,0 +1,57 @@
+name: Create release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Package debee and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check versions, CHANGELOG and release notes
+        run: bash .github/scripts/check-release.sh "${GITHUB_REF_NAME}"
+
+      - name: Release body
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          if [ -f "release-notes/${VER}.md" ]; then
+            cp "release-notes/${VER}.md" release-body.md
+          else
+            # Patch without notes: the CHANGELOG section is the body
+            awk -v v="## [${VER}]" 'index($0, v) == 1 { on = 1; next } on && /^## \[/ { exit } on' \
+              postgresql/CHANGELOG.md > release-body.md
+          fi
+          head -5 release-body.md
+
+      - name: Package zip
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          ZIP="debee-${VER}.zip"
+          NOTES=""
+          [ -f "release-notes/${VER}.md" ] && NOTES="release-notes/${VER}.md"
+          zip -r "${ZIP}" \
+            postgresql/debee.ps1 postgresql/debee.sh postgresql/debee.py \
+            postgresql/extract-db-objects.py \
+            postgresql/README.md postgresql/CHANGELOG.md postgresql/docs postgresql/tests \
+            debee/version_table_template.html \
+            ai README.md ${NOTES} \
+            -x '*/__pycache__/*' '*.pyc'
+          sha256sum "${ZIP}" > "${ZIP}.sha256"
+          unzip -l "${ZIP}"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: debee ${{ github.ref_name }}
+          body_path: release-body.md
+          files: |
+            debee-*.zip
+            debee-*.zip.sha256
+          prerelease: ${{ contains(github.ref_name, '-') }}

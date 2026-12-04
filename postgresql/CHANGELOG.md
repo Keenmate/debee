@@ -5,7 +5,7 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.3.0] - 2026-12-03
+## [1.3.0] - 2026-12-04
 
 ### Added
 - **Test filter syntax** for `--test-filter` / `-TestFilter`: comma-separated terms, each a name substring, a glob (`test_popup_*`, whole name, case-sensitive), an exact name (selects only that test, so `test_personal_document` no longer also picks `test_personal_document_access`), `@group`, `suite/file` (only the matching test files of a suite; its shared setup, `000_*` setup and `900+` cleanup still run), or `!term` to exclude. Only exclusions = everything else.
@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **A filter that matches nothing fails `runTests`** (error, exit code 1) instead of a warning, so stale filters in Makefiles or CI jobs are noticed. A single term that matches nothing while others do prints `Test filter term matched nothing: <term>`.
 - **debee.ps1 no longer treats the filter as a regular expression** (it did until 1.1.x, unlike debee.py / debee.sh); use comma lists, globs or groups instead of `a|b`.
+
+### Packaging
+- **GitHub releases**: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which checks versions / CHANGELOG / release notes (`.github/scripts/check-release.sh`), builds `debee-X.Y.Z.zip` with a `.sha256` and publishes the release with `release-notes/X.Y.Z.md` as its text.
+- **Release notes**: `release-notes/<version>.md` is the per-release upgrade guide (template: `.github/release-notes-template.md`). `1.3.0.md` covers everything since 1.0.5, the last tagged version.
+
+### Docs
+- Requirements corrected: `debee.sh` needs Bash 4.3+ (name references, since 1.2.0), `debee.py` Python 3.7+ (`dataclasses`).
 
 ## [1.2.0] - 2026-12-03
 

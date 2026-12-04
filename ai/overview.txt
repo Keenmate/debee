@@ -114,6 +114,6 @@ VERSION HISTORY
 DEPENDENCIES
 ------------
 - PostgreSQL client tools (psql, pg_restore)
-- One of: PowerShell 5.1+, Bash 4.0+, or Python 3.6+
-- Python 3.6+ (for extract-db-objects.py, standard library only)
+- One of: PowerShell 5.1+, Bash 4.3+, or Python 3.7+
+- Python 3.7+ (for extract-db-objects.py, standard library only)
 - No external Python packages required

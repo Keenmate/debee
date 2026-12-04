@@ -403,7 +403,7 @@ prepare_version_table() {
     elif command -v python &> /dev/null; then
         python_cmd="python"
     else
-        print_error "Python not found. Please install Python 3.6+"
+        print_error "Python not found. Please install Python 3.7+"
         return 1
     fi
 

@@ -27,10 +27,10 @@ debee.py        Native     Native         Native         Native
 
 Runtime Requirements:
   debee.ps1     PowerShell 5.1+ (Windows) or PowerShell Core 6.0+
-  debee.sh      Bash 4.0+
-  debee.py      Python 3.6+
+  debee.sh      Bash 4.3+
+  debee.py      Python 3.7+
 
-All also require: psql, pg_restore, Python 3.6+ (for extract-db-objects.py)
+All also require: psql, pg_restore, Python 3.7+ (for extract-db-objects.py)
 
 CLI REFERENCE — POWERSHELL (debee.ps1)
 --------------------------------------

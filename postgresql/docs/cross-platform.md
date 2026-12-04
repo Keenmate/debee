@@ -32,10 +32,10 @@ All three implementations support every operation and produce identical results.
 | Orchestrator | Runtime |
 |-------------|---------|
 | `debee.ps1` | PowerShell 5.1+ (Windows) or PowerShell Core 6.0+ |
-| `debee.sh` | Bash 4.0+ |
-| `debee.py` | Python 3.6+ |
+| `debee.sh` | Bash 4.3+ |
+| `debee.py` | Python 3.7+ |
 
-All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) and Python 3.6+ (for `extract-db-objects.py` used by `prepareVersionTable`).
+All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) and Python 3.7+ (for `extract-db-objects.py` used by `prepareVersionTable`).
 
 ## CLI Reference
 

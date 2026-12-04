@@ -76,8 +76,8 @@ python debee.py -o updateDatabase
 | Orchestrator | Platform | Runtime Required |
 |-------------|----------|------------------|
 | `debee.ps1` | Windows, Linux*, macOS* | PowerShell 5.1+ or Core 6.0+ |
-| `debee.sh`  | Linux, macOS, WSL | Bash 4.0+ |
-| `debee.py`  | Windows, Linux, macOS | Python 3.6+ |
+| `debee.sh`  | Linux, macOS, WSL | Bash 4.3+ |
+| `debee.py`  | Windows, Linux, macOS | Python 3.7+ |
 
 \* With PowerShell Core installed
 
