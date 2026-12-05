@@ -67,7 +67,7 @@ Self-update (→ updating.txt):
   DEBEEFEATURES             Optional parts, NAME:on|off;...        Values: AI, VERSIONTABLE, DOCS
                             (default all on; VERSIONTABLE:off
                             also stops prepareVersionTable)
-  DEBEEUPDATECHECK          false -> no daily update check line    Values: true, false
+  DEBEEUPDATECHECK          daily update check: unset = terminal only, true = always, false = never
   DEBEEUPDATEURL            Release source, URL or local folder    Default: GitHub releases
 
 LOCAL OVERRIDES PATTERN

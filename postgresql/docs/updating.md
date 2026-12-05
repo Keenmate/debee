@@ -95,16 +95,24 @@ project, for example a customised `version_table_template.html`:
 
 ## Update check
 
-At most once a day, a run prints one line when a newer release exists:
+When you run debee in a terminal, at most once a day, it prints one line when a newer release exists:
 
 ```
 debee 1.6.0 is available (you have 1.5.0), update with: .\debee.ps1 -Operations updateDebee
 ```
 
-The line goes to stderr, so it doesn't end up in captured output. The check never installs anything, has a
-2-second network timeout and stays silent when it can't reach the source. It is skipped with `-q` / `--silent`,
-when the `CI` environment variable is set (to any value), and with `DEBEEUPDATECHECK=false` in `debee.env`.
-The time of the last check is in `.debee/update-check.json`.
+The check only runs when stderr is a terminal: scripts, `docker build`, pipelines, captured or redirected output
+and AI agents never make the request. The line goes to stderr, so it doesn't end up in captured output. The check
+never installs anything, has a 2-second network timeout and stays silent when it can't reach the source. The time
+of the last check is in `.debee/update-check.json`, shared by every run in the folder.
+
+| `DEBEEUPDATECHECK` | Check |
+|---|---|
+| unset | on a terminal only |
+| `true` | also without a terminal |
+| `false` | never |
+
+It is always skipped with `-q` / `--silent` and when the `CI` environment variable is set (to any value).
 
 ## Release source
 

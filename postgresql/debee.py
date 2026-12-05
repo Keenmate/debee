@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 import os
 import sys
@@ -820,7 +820,11 @@ class DebeeOrchestrator:
         return load_updater()["main"](list(args))
 
     def check_for_update(self) -> None:
-        """At most once a day: one line when a newer release exists (DEBEEUPDATECHECK=false turns it off)"""
+        """At most once a day: one line when a newer release exists. Only on a terminal (scripts, containers and
+        agents don't ask), unless DEBEEUPDATECHECK=true; DEBEEUPDATECHECK=false turns it off."""
+        setting = os.environ.get("DEBEEUPDATECHECK", "").strip().lower()
+        if setting not in ("on", "true", "1", "yes") and not sys.stderr.isatty():
+            return
         try:
             self.run_updater("check", "--current", __version__, "--command", UPDATE_COMMAND_HINT)
         except Exception:  # the check must never stop a run; the updater already swallows network errors
@@ -2139,7 +2143,7 @@ ENVIRONMENT VARIABLES
     DEBEEFEATURES         NAME:on|off;... (default all on): AI (debee/ai), VERSIONTABLE
                           (extract-db-objects.py + template; off also stops prepareVersionTable),
                           DOCS (debee/docs, README, CHANGELOG, release notes, example tests)
-    DEBEEUPDATECHECK      false -> no daily "debee X is available" line (also skipped with -q or CI set)
+    DEBEEUPDATECHECK      daily "debee X is available" line, on a terminal only; true -> also without one, false -> never (skipped with -q or CI set)
     DEBEEUPDATEURL        Release source, URL or local folder (default https://github.com/KeenMate/debee/releases)
 
 PRODUCTION CONFIRMATION

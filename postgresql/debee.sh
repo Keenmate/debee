@@ -3,7 +3,7 @@
 # Debee - PostgreSQL Migration Orchestrator (Bash Version)
 # Pure orchestration script - all database logic lives in external SQL files
 
-DEBEE_VERSION="1.5.0"
+DEBEE_VERSION="1.5.1"
 
 set -e  # Exit on error
 
@@ -2191,7 +2191,7 @@ ENVIRONMENT VARIABLES
     DEBEEFEATURES         NAME:on|off;... (default all on): AI (debee/ai), VERSIONTABLE
                           (extract-db-objects.py + template; off also stops prepareVersionTable),
                           DOCS (debee/docs, README, CHANGELOG, release notes, example tests)
-    DEBEEUPDATECHECK      false -> no daily "debee X is available" line (also skipped with -q or CI set)
+    DEBEEUPDATECHECK      daily "debee X is available" line, on a terminal only; true -> also without one, false -> never (skipped with -q or CI set)
     DEBEEUPDATEURL        Release source, URL or local folder (default https://github.com/KeenMate/debee/releases)
 
 PRODUCTION CONFIRMATION
@@ -2388,11 +2388,17 @@ confirm_production() {
 }
 
 if [[ " ${OPERATIONS[*]} " != *" updateDebee "* ]]; then
-    # The updater checks DEBEEUPDATECHECK / CI too; skipping here saves starting Python
+    # The updater checks DEBEEUPDATECHECK / CI too; skipping here saves starting Python. Only on a
+    # terminal (scripts, containers and agents don't ask), unless DEBEEUPDATECHECK=true.
     case "${DEBEEUPDATECHECK,,}" in
         off|false|0|no) ;;
         *)
-            if [[ "$SILENT" != true && -z "${CI:-}" ]] && update_check_due; then
+            is_check_wanted=false
+            case "${DEBEEUPDATECHECK,,}" in
+                on|true|1|yes) is_check_wanted=true ;;
+                *) [[ -t 2 ]] && is_check_wanted=true ;;
+            esac
+            if [[ "$is_check_wanted" == true && "$SILENT" != true && -z "${CI:-}" ]] && update_check_due; then
                 run_debee_updater check --current "$DEBEE_VERSION" --command "$UPDATE_COMMAND_HINT" || true
             fi
             ;;

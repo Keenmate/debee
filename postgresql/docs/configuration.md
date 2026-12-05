@@ -99,7 +99,7 @@ See [Testing](testing.md).
 |----------|---------|---------|
 | `DEBEESCRIPTS` | Orchestrators `updateDebee` keeps in the folder (default: the ones already there) | `ps1;py` |
 | `DEBEEFEATURES` | Optional parts, `NAME:on` / `NAME:off` (default all on): `AI`, `VERSIONTABLE` (off also stops `prepareVersionTable`), `DOCS` | `AI:on;VERSIONTABLE:off` |
-| `DEBEEUPDATECHECK` | `false` turns off the daily "debee X is available" line | `false` |
+| `DEBEEUPDATECHECK` | The daily "debee X is available" line: unset = on a terminal only, `true` = also without one, `false` = never | `false` |
 | `DEBEEUPDATEURL` | Release source: a URL with GitHub's release paths or a local folder (default `https://github.com/KeenMate/debee/releases`) | `\\fileserver\debee-releases` |
 
 See [Updating](updating.md).

@@ -31,7 +31,7 @@ param (
 	[switch]$Help
 )
 
-$DebeeVersion = "1.5.0"
+$DebeeVersion = "1.5.1"
 
 function Show-DebeeHelp {
 	Write-Host ""
@@ -217,7 +217,7 @@ ENVIRONMENT VARIABLES
     DEBEEFEATURES         NAME:on|off;... (default all on): AI (debee/ai), VERSIONTABLE
                           (extract-db-objects.py + template; off also stops prepareVersionTable),
                           DOCS (debee/docs, README, CHANGELOG, release notes, example tests)
-    DEBEEUPDATECHECK      false -> no daily "debee X is available" line (also skipped with -q or CI set)
+    DEBEEUPDATECHECK      daily "debee X is available" line, on a terminal only; true -> also without one, false -> never (skipped with -q or CI set)
     DEBEEUPDATEURL        Release source, URL or local folder (default https://github.com/KeenMate/debee/releases)
 
 PRODUCTION CONFIRMATION
@@ -2058,7 +2058,10 @@ function Write-DebeeKeptFile {
 # At most once a day: one line on stderr when a newer release exists. Never fails the run.
 function Invoke-DebeeUpdateCheck {
 	try {
-		if ($script:DebeeOffValues -contains "$Env:DEBEEUPDATECHECK".Trim().ToLower() -or $Env:CI) { return }
+		$setting = "$Env:DEBEEUPDATECHECK".Trim().ToLower()
+		if ($script:DebeeOffValues -contains $setting -or $Env:CI) { return }
+		# Only on a terminal (scripts, containers and agents don't ask), unless DEBEEUPDATECHECK=true
+		if ($script:DebeeOnValues -notcontains $setting -and [Console]::IsErrorRedirected) { return }
 		$baseUrl = Get-DebeeReleaseSourceUrl
 		$now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 		$isFresh = $false

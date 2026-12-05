@@ -234,7 +234,7 @@ Q: How do I keep only some scripts or leave out the AI files / version table?
 A: → updating.txt (DEBEESCRIPTS=ps1, DEBEEFEATURES=AI:off;VERSIONTABLE:off)
 
 Q: How do I turn off the "debee X is available" line?
-A: → updating.txt (DEBEEUPDATECHECK=false; also off with -q and in CI)
+A: → updating.txt (DEBEEUPDATECHECK=false; also off with -q, in CI and without a terminal)
 
 Q: I dropped a function and created it under a new name; how do I keep its history?
 A: → version-table.txt (-- debee:continued-by new_name on the DROP, or -- debee:continues
