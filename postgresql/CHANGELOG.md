@@ -5,7 +5,7 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.0] - 2026-12-04
+## [1.5.0] - 2026-12-05
 
 ### Added
 - **`updateDebee` operation**: updates debee itself in the project folder from its GitHub releases, the latest or `--to-version X` (`-ToVersion`). It downloads the zip, checks its SHA-256 and every file against the release manifest, lists the files it adds / updates / removes and asks first (`-y` skips). A file changed locally since the last update stops it unless `--force` (`-Force`); line endings don't count (CRLF is read as LF). Copies of replaced and removed files go to `.debee/backup/<installed version>-<timestamp>/`; when swapping the files in fails, the old ones are put back. Runs on its own, without other operations; `DBPRODENVIRONMENT` does not apply. `debee.sh` runs the same Python program as `debee.py`, `debee.ps1` has a native implementation. See `docs/updating.md`.
