@@ -141,6 +141,10 @@ Those versions have no `updateDebee`. Once, by hand:
    removes what they leave out.
 3. A customised `debee/version_table_template.html`: keep a copy before unpacking, the zip contains the
    template and overwrites it. From then on `updateDebee` notices local changes and stops instead.
+4. Windows, zip downloaded with a browser: the unpacked files carry its "downloaded from the internet" mark, and
+   PowerShell refuses `debee.ps1` with *is not digitally signed*. Run `Get-ChildItem -Recurse | Unblock-File` in
+   the project folder once (or tick **Unblock** in the zip's Properties before unpacking). `updateDebee` doesn't
+   set the mark.
 
 If you unpacked an older zip into the project, its `ai/`, `postgresql/`, `release-notes/` and root `README.md` are
 not used by debee and can be deleted (check first that they are not your own).

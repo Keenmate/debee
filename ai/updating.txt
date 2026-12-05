@@ -64,6 +64,8 @@ extract-db-objects.py and debee/), so debee/manifest.json exists; then set DEBEE
 DEBEEFEATURES. Copy a customised debee/version_table_template.html first (the zip overwrites
 it; later updates stop on local changes instead). Leftovers of an
 old zip unpacked into the project (ai/, postgresql/, release-notes/, root README.md) are not used.
+Windows: a zip downloaded with a browser marks the unpacked files; debee.ps1 then fails with
+"is not digitally signed". Fix once: Get-ChildItem -Recurse | Unblock-File (updateDebee doesn't mark).
 
 Release source tree (DEBEEUPDATEURL, GitHub or a mirror / local folder):
   latest/download/debee.json, download/vX/debee.json, download/vX/debee-X.zip
