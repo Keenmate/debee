@@ -5,6 +5,11 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - unreleased
+
+### Fixed
+- **`debee.py` no longer crashes on output its console code page can't show.** With output redirected on Windows (a pipe, a file, an AI agent) Python writes cp1252, and a test failure or psql message with `č` / `Č` ended `runTests` with `UnicodeEncodeError` before the summary. Such characters are now printed as `?`. Scenario `runtests-unicode`.
+
 ## [1.5.1] - 2026-12-05
 
 ### Changed

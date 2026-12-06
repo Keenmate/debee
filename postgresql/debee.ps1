@@ -31,7 +31,7 @@ param (
 	[switch]$Help
 )
 
-$DebeeVersion = "1.5.1"
+$DebeeVersion = "1.5.2"
 
 function Show-DebeeHelp {
 	Write-Host ""

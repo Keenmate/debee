@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 
 import os
 import sys
@@ -2171,6 +2171,12 @@ def format_llm_output() -> str:
 
 def main():
     """Main entry point"""
+    # Redirected output on Windows is cp1252: a character it lacks (Czech in a test failure) must not end the run
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(
         description='PostgreSQL Migration Orchestrator - Python Version',
         formatter_class=argparse.RawDescriptionHelpFormatter,
