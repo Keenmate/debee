@@ -886,7 +886,13 @@ class DebeeOrchestrator:
 
     def print_env(self, export: bool) -> None:
         """--print-env: the merged settings with the file each came from, passwords masked.
-        --export-env: KEY=value lines in env file format, nothing else (for other scripts)."""
+        --export-env: KEY=value lines in env file format, nothing else (for other scripts).
+        Redirected output is UTF-8: another program reads it (Windows would write the ANSI code page)."""
+        if not sys.stdout.isatty():
+            try:
+                sys.stdout.reconfigure(encoding="utf-8")
+            except (AttributeError, ValueError):
+                pass
         if not export:
             print("Environment files: " + " -> ".join(self.env_files))
         for key in sorted(self.env_vars):

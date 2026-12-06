@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **`debee.sh` removed the backslashes from env file values**: it trimmed them with `xargs`, which reads `\` as an escape, so `DBPSQLFILE=e:\Programs\pg-bin-17\psql` became `e:Programspg-bin-17psql` (and a value with an apostrophe stopped the run with "unmatched single quote"). It trims with shell parameter expansion now and keeps the value as written.
 - **`debee.ps1` skipped env file lines whose value contains `=`** ("Skipping invalid line", e.g. a URL with a query string) and kept surrounding quotes (`"two words"`). It splits at the first `=` and removes one pair of matching quotes, like `debee.py` / `debee.sh`; it also reads the files as UTF-8 on Windows PowerShell 5.1.
+- **`--print-env` / `--export-env` write UTF-8 when the output is redirected.** On Windows `debee.py` wrote the ANSI code page (`Žluťoučký` came out as `?`) and `debee.ps1` the console's (`Zlutoucky`), so a script reading `--export-env` got other values than debee uses.
 - All three now remove only a matching pair of quotes around the whole value (`debee.sh` stripped a leading and a trailing quote independently). Scenario `env-values`.
 
 ## [1.6.0] - 2026-12-06

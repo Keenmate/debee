@@ -332,6 +332,9 @@ function Get-EnvFileChain {
 # -ExportEnv: KEY=value lines in env file format, nothing else (for other scripts).
 function Write-DebeeEnv {
 	param([switch]$Export)
+	# redirected output is UTF-8: another program reads it (Windows would write the ANSI code page);
+	# the run ends right after, and a pipeline inside PowerShell passes strings, not bytes
+	if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) }
 	if (-not $Export) { Write-Output ("Environment files: " + ($script:EnvFiles -join " -> ")) }
 	$keys = [string[]]@($script:EnvFileKeys.Keys)
 	[Array]::Sort($keys, [StringComparer]::Ordinal)
