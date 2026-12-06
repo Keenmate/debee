@@ -5,6 +5,11 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - unreleased
+
+### Changed
+- **`extract-db-objects.py` / `prepareVersionTable` index the pre- and post-update scripts the env file names** (`DBPREUPDATESCRIPTS`, `DBPOSTUPDATESCRIPTS`), whatever their name or folder, in run order: pre-update scripts before the migrations, post-update scripts after them. A script can live in e.g. `global/` and keep a name that says what it is, instead of a `9N_` prefix that looks like part of the numbered update flow. The `9N_*.sql` files of the project folder are indexed only when neither setting is set (as before), so a `9N_` file the env file doesn't name no longer appears in the history. Pre-update scripts were not indexed at all before. A named script inside `DBADHOCDIRECTORY` is indexed once, as a pre/post-update script. Scenario `version-table-scripts`.
+
 ## [1.6.0] - 2026-12-06
 
 ### Added

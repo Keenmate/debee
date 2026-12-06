@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """extract-db-objects - index the database objects defined in debee migration files.
 
-Reads the migration files of the current folder (NNN_*.sql, the 9N_*.sql post-update scripts and
+Reads the migration files of the current folder (NNN_*.sql, the pre- and post-update scripts named
+in DBPREUPDATESCRIPTS / DBPOSTUPDATESCRIPTS - or, when neither is set, the 9N_*.sql files - and
 999-examples.sql) and every .sql file under DBADHOCDIRECTORY, splits them into SQL statements and
 records every CREATE / ALTER / DROP of a schema, table, view, materialized view, index, function,
 procedure or trigger with its file and line range. An object's changes are its revisions. Calls of
@@ -65,6 +66,8 @@ POST_UPDATE_FILE_PATTERN = re.compile(r'^9(\d)_.*\.sql$', re.IGNORECASE)
 EXAMPLES_FILE_NAME = '999-examples.sql'
 
 ADHOC_DIRECTORY_VARIABLE = 'DBADHOCDIRECTORY'
+PRE_UPDATE_SCRIPTS_VARIABLE = 'DBPREUPDATESCRIPTS'
+POST_UPDATE_SCRIPTS_VARIABLE = 'DBPOSTUPDATESCRIPTS'
 DIFF_TOOL_VARIABLE = 'DBDIFFTOOL'
 ENV_FILE_NAMES = ('.debee.env', 'debee.env')  # the first file that sets a variable wins
 
@@ -1199,9 +1202,41 @@ def parse_sql_file(content: str) -> ParsedFile:
 # files, the parse cache, settings, the diff tool
 
 
-def get_sql_files(adhoc_directory: Optional[str]) -> List[SqlFile]:
-    """Migration files of the current folder in run order, then the ad-hoc scripts by path."""
+def get_project_file_name(path: Path) -> str:
+    """The path relative to the project folder, with / (as reported), else as given."""
+    try:
+        return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def get_script_paths(setting: Optional[str]) -> List[Path]:
+    """The existing files of a ;-separated script setting (DBPREUPDATESCRIPTS / DBPOSTUPDATESCRIPTS), in order.
+    A missing file is left out; the orchestrator warns about it when it runs."""
+    paths = []
+    for entry in (setting or '').split(';'):
+        entry = entry.strip()
+        if entry and Path(entry).is_file():
+            paths.append(Path(entry))
+    return paths
+
+
+def get_sql_files(adhoc_directory: Optional[str], pre_update_scripts: Optional[str] = None,
+                  post_update_scripts: Optional[str] = None) -> List[SqlFile]:
+    """The files in run order: the pre-update scripts, the migrations, the post-update scripts and
+    999-examples.sql, then the ad-hoc scripts by path. The pre- and post-update scripts are the ones the
+    env file names (any name, any folder); a project that names none gets the 9N_*.sql files of the folder."""
     ordered = []
+    named_scripts = set()
+    configured = get_script_paths(pre_update_scripts), get_script_paths(post_update_scripts)
+    for group, paths in ((0, configured[0]), (2, configured[1])):
+        for index, path in enumerate(paths):
+            file_name = get_project_file_name(path)
+            if file_name not in named_scripts:
+                named_scripts.add(file_name)
+                ordered.append(((group, index, file_name), SqlFile(path, file_name, Source.MIGRATION)))
+    use_post_update_pattern = not (pre_update_scripts or '').strip() and not (post_update_scripts or '').strip()
+
     for path in Path('.').iterdir():
         if not path.is_file() or path.suffix.lower() != '.sql':  # *.SQL too, as the orchestrators run them
             continue
@@ -1210,20 +1245,17 @@ def get_sql_files(adhoc_directory: Optional[str]) -> List[SqlFile]:
         post_update_match = POST_UPDATE_FILE_PATTERN.match(name)
         if migration_match:
             number = int(migration_match.group(1))
-            ordered.append(((0, number, name), SqlFile(path, name, Source.MIGRATION, number)))
-        elif post_update_match:
-            ordered.append(((1, int(post_update_match.group(1)), name), SqlFile(path, name, Source.MIGRATION)))
+            ordered.append(((1, number, name), SqlFile(path, name, Source.MIGRATION, number)))
+        elif post_update_match and use_post_update_pattern:
+            ordered.append(((2, int(post_update_match.group(1)), name), SqlFile(path, name, Source.MIGRATION)))
         elif name.lower() == EXAMPLES_FILE_NAME:
-            ordered.append(((2, 0, name), SqlFile(path, name, Source.MIGRATION)))
+            ordered.append(((3, 0, name), SqlFile(path, name, Source.MIGRATION)))
 
     if adhoc_directory and Path(adhoc_directory).is_dir():
         for path in Path(adhoc_directory).glob('**/*.sql'):
-            if path.is_file():
-                try:
-                    file_name = path.resolve().relative_to(Path.cwd().resolve()).as_posix()
-                except ValueError:
-                    file_name = path.as_posix()
-                ordered.append(((3, 0, file_name), SqlFile(path, file_name, Source.ADHOC)))
+            file_name = get_project_file_name(path)
+            if path.is_file() and file_name not in named_scripts:
+                ordered.append(((4, 0, file_name), SqlFile(path, file_name, Source.ADHOC)))
 
     return [sql_file for _, sql_file in sorted(ordered, key=lambda item: item[0])]
 
@@ -1743,7 +1775,8 @@ def build_catalog(sql_files: List[SqlFile], parsed_files: Dict[str, ParsedFile])
 
 
 def get_project_catalog(use_cache: bool, on_message: MessageSink) -> ObjectCatalog:
-    sql_files = get_sql_files(get_setting(ADHOC_DIRECTORY_VARIABLE))
+    sql_files = get_sql_files(get_setting(ADHOC_DIRECTORY_VARIABLE), get_setting(PRE_UPDATE_SCRIPTS_VARIABLE),
+                              get_setting(POST_UPDATE_SCRIPTS_VARIABLE))
     return build_catalog(sql_files, parse_sql_files(sql_files, use_cache, on_message))
 
 

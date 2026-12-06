@@ -41,10 +41,16 @@ DBVERSIONTABLEFORMATS=html;json;md;csv
 ## What Gets Tracked
 
 ### Files, in run order
-1. Migrations `NNN_*.sql` (by number)
-2. Post-update scripts `9N_*.sql` (e.g. `99_fix_permissions.sql`) — they run after every migration
-3. `999-examples.sql` (the example file of a project template; it runs after the migrations)
-4. Every `.sql` file under `DBADHOCDIRECTORY`, recursively, by path
+1. Pre-update scripts named in `DBPREUPDATESCRIPTS`, in that order
+2. Migrations `NNN_*.sql` (by number)
+3. Post-update scripts named in `DBPOSTUPDATESCRIPTS`, in that order — any name, any folder
+   (e.g. `global/fix_permissions.sql`). Only when neither setting is set: the `9N_*.sql` files of
+   the project folder (e.g. `99_fix_permissions.sql`)
+4. `999-examples.sql` (the example file of a project template; it runs after the migrations)
+5. Every other `.sql` file under `DBADHOCDIRECTORY`, recursively, by path
+
+Scripts that run on every update don't need a numbered name: keep them in a folder such as
+`global/` and list them in the env file; the history follows the env file you run with (`-e`).
 
 ### Object types
 Schemas, tables, views, materialized views, indexes, functions, procedures, triggers.
@@ -131,7 +137,7 @@ select * from public.stop_version_update('23');
 - A version may span several files (`063_update_script_v9_part1.sql` … `part3.sql`).
 - A version without a stop ends where the next version of the same component starts; one that never ends lasts to the last migration. `--versions` marks both.
 - Components (`_component`, default `main`) are tracked separately; a revision belongs to the version started last. Write `v1.1:keen_auth_permissions` when the same version number exists in several components.
-- Post-update (`9N_*.sql`) and ad-hoc scripts run outside versions.
+- Pre/post-update and ad-hoc scripts run outside versions.
 
 ```
 $ python extract-db-objects.py --versions

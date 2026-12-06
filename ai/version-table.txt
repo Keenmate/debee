@@ -35,10 +35,12 @@ Base filename: DBVERSIONTABLEFILENAME (default: db-objects)
 
 FILES, IN RUN ORDER
 -------------------
-  1. NNN_*.sql migrations (by number)
-  2. 9N_*.sql post-update scripts (e.g. 99_fix_permissions.sql): after every migration
-  3. 999-examples.sql (example file of a project template, runs after the migrations)
-  4. every .sql under DBADHOCDIRECTORY, recursively, by path (reported as a relative path)
+  1. pre-update scripts named in DBPREUPDATESCRIPTS (in that order)
+  2. NNN_*.sql migrations (by number)
+  3. post-update scripts named in DBPOSTUPDATESCRIPTS (in that order; any name / folder, e.g.
+     global/fix_permissions.sql). Only when neither setting is set: the folder's 9N_*.sql files
+  4. 999-examples.sql (example file of a project template, runs after the migrations)
+  5. every other .sql under DBADHOCDIRECTORY, recursively, by path (reported as a relative path)
 
 PARSING RULES
 -------------
