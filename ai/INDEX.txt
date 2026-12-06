@@ -177,6 +177,7 @@ U
 -
 updateDatabase → operations.txt
 updateDebee → updating.txt, operations.txt
+checkProject, --online (read-only project checks) → operations.txt
 Update check (debee X is available) → updating.txt
 Upgrading debee → updating.txt
 

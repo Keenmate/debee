@@ -41,7 +41,8 @@ Debee **does** read configuration, execute your SQL scripts in order, call Postg
 
 **0. Install:** unpack `debee-<version>.zip` from the [releases](https://github.com/KeenMate/debee/releases)
 into the project folder (the scripts land next to your migrations, everything else in `debee/`). Later,
-`updateDebee` installs new releases ([Updating](docs/updating.md)).
+`updateDebee` installs new releases ([Updating](docs/updating.md)); `checkProject` reviews the project
+(env files, migrations, history, tests) without changing anything ([Operations](docs/operations.md#checkproject)).
 
 **1. Create a configuration file:**
 

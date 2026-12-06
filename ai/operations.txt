@@ -17,6 +17,7 @@ execSql                 Executes a SQL file, inline SQL, or opens interactive ps
 runTests                Runs test files and suites (→ testing.txt)
 fullService             Runs: recreate → restore → pre-update → update → post-update
 updateDebee             Updates debee itself in the project folder (→ updating.txt)
+checkProject            Read-only checks of env files, migrations, history, tests (--online: the DB)
 
 RUNNING OPERATIONS
 ------------------
@@ -175,3 +176,20 @@ psql/pg_restore output remain, so execSql output pipes cleanly without 2>/dev/nu
 Also skips the daily update check line (→ updating.txt).
 
   ./debee.sh -o execSql --sql "SELECT version();" --silent
+
+CHECKPROJECT
+------------
+Read-only. Without -e: every environment in the folder; -e x: only x (chain + local file). The
+migration / history / test checks are project-wide. --online / -Online connects read-only to the
+selected environment (default without -e); no production prompt.
+  ./debee.sh -o checkProject [-e x] [--online]      .\debee.ps1 -Operations checkProject [-Online]
+Env files: *PASSWORD* in a git-tracked file; committed .debee*.env; env file neither committed nor
+  ignored; unknown DB*/DEBEE* key (not in DBPSQLVARS, no script reads it); missing script / folder;
+  broken DEBEEBASEENV; unknown DBOPERATIONS entry; prod + recreate script; DBUPDATESTARTNUMBER above
+  the newest migration; empty DBDESTDB; DBBACKUPFILE not on this machine (note).
+Migrations: .sql that looks like a migration but isn't NNN_*.sql and no env file names it; gaps (note).
+Object history: extractor warnings; committed db-objects.* older than the newest migration.
+Tests: group / order entries matching nothing; suites in no group (note); missing setup files; suite
+  files not NNN_*.sql; under transaction isolation: set search_path / begin; / commit;, 9xx cleanup.
+--online: connection, PostgreSQL 13+, __version: started-not-finished, versions not applied (note).
+Output: ERROR / WARNING / NOTE grouped by file; exit 1 on an error. Runs with Python in all three.

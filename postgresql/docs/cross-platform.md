@@ -55,6 +55,7 @@ All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) 
   [-Yes] [-y]                   # Skip the production confirmation prompt
   [-ToVersion <string>]         # Release for updateDebee (default: the latest)
   [-Force]                      # updateDebee: overwrite files changed locally
+  [-Online]                     # checkProject: also connect read-only to the environment
   [-Version] [-V]               # Print version and exit
   [-Help] [-h] [-?]             # Show help and exit
   [-Llm]                        # Print full CLI reference for LLM/AI assistants

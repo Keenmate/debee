@@ -16,6 +16,7 @@ Debee provides composable operations that can be run individually or combined. E
 | `runTests` | Runs test files and suites (see [Testing](testing.md)) |
 | `fullService` | Runs all operations in sequence: recreate → restore → pre-update → update → post-update |
 | `updateDebee` | Updates debee itself in the project folder from its releases (see [Updating](updating.md)) |
+| `checkProject` | Read-only checks of env files, migrations, object history and tests; `--online` also the database ([below](#checkproject)) |
 
 ## Running Operations
 
@@ -198,3 +199,45 @@ Pass `-q`/`--silent` (or `-Silent`/`-q` in PowerShell) to suppress orchestration
 ```bash
 ./debee.sh -o execSql --sql "SELECT version();" --silent
 ```
+
+## checkProject
+
+Read-only checks of the project, for a developer before a commit or as a CI step. Nothing is written,
+and without `--online` nothing connects anywhere.
+
+```bash
+./debee.sh -o checkProject                        # every environment + the project
+./debee.sh -o checkProject -e gcp-test            # only gcp-test + the project
+./debee.sh -o checkProject -e gcp-test --online   # ... and connect to gcp-test (read-only)
+.\debee.ps1 -Operations checkProject -Online
+```
+
+| Command | Env files checked | `--online` connects to |
+|---|---|---|
+| `checkProject` | every environment in the folder | — |
+| `checkProject --online` | every environment | the default environment |
+| `checkProject -e x` | only `x` (its `DEBEEBASEENV` chain and local file) | — |
+| `checkProject -e x --online` | only `x` | `x` |
+
+What it checks:
+
+- **Env files** (each environment with its chain and local file): a `*PASSWORD*` in a file git tracks; a
+  committed local `.debee*.env`; an env file neither committed nor ignored; a `DB*` / `DEBEE*` setting
+  debee doesn't know (not in `DBPSQLVARS`, not read by a script), probably a typo; scripts and folders
+  the settings name that don't exist; a broken `DEBEEBASEENV`; an unknown operation in `DBOPERATIONS`;
+  a production environment with a recreate script; `DBUPDATESTARTNUMBER` above the newest migration; an
+  empty `DBDESTDB`; a `DBBACKUPFILE` not on this machine (note).
+- **Migrations**: `.sql` files that look like migrations but don't match `NNN_*.sql` (`63_x.sql`,
+  `063-x.sql`) and that no env file names, so they never run; gaps in the numbering (note).
+- **Object history**: the warnings of `extract-db-objects.py`; a committed `db-objects.*` older than the
+  newest migration.
+- **Tests**: groups or `order` entries that match nothing, suites in no group (note), missing setup
+  files, suite files that aren't `NNN_*.sql`, and under transaction isolation `set search_path` /
+  `begin;` / `commit;` in a test file and `9xx` cleanup files.
+- **`--online`** (the selected environment, read-only): the connection, PostgreSQL 13+ for the test
+  helpers, and with a `__version` table the versions that were started but never finished and the
+  versions in the files that aren't applied there (note). A production environment is not asked about
+  (it only reads); debee prints that it connects to one.
+
+Every finding is `ERROR`, `WARNING` or `NOTE`, grouped by the file it is about; the exit code is 1 when
+there is an error. The checks run with Python in all three scripts (`debee.ps1` too).

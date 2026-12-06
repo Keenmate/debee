@@ -2307,9 +2307,14 @@ def parse_arguments(argv: Optional[List[str]]) -> argparse.Namespace:
 
 
 def configure_output() -> None:
-    """Redirected output is UTF-8 like the SQL files, not the Windows ANSI code page."""
+    """Redirected output is UTF-8 like the SQL files, not the Windows ANSI code page. A stream that claims
+    to be a terminal but isn't one (NUL on Windows) replaces what it can't encode instead of crashing."""
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, 'reconfigure') and not stream.isatty():
+        if not hasattr(stream, 'reconfigure'):
+            continue
+        if stream.isatty():
+            stream.reconfigure(errors='replace')
+        else:
             stream.reconfigure(encoding='utf-8')
 
 

@@ -46,6 +46,7 @@ Examples:
 - `runTests` - Run SQL test files and suites
 - `fullService` - Run all operations in sequence
 - `updateDebee` - Update debee itself in the project folder from its releases (runs on its own)
+- `checkProject` - Read-only checks of the project (env files, migrations, history, tests; `--online`)
 
 ### Environment Configuration
 Uses `.env` files for configuration:
@@ -90,7 +91,8 @@ Add or extend a scenario for every behavior change; use `"since"` for features o
 `known_issue` (per implementation) for bugs that are recorded but not fixed yet.
 
 Keep in sync across `debee.ps1`, `debee.sh`, `debee.py`: the `--llm` text and the embedded
-`DEBEE_TEST_HELPERS_SQL` must stay byte-identical. `DEBEE_UPDATER_PY` (updateDebee and the update
+`DEBEE_TEST_HELPERS_SQL` must stay byte-identical, and so must `DEBEE_CHECK_PY` (checkProject; all
+three run it with Python). `DEBEE_UPDATER_PY` (updateDebee and the update
 check) is byte-identical in `debee.py` and `debee.sh`; `debee.ps1` has a native port (the `*-Debee*`
 functions) that must make the same decisions and print the same messages.
 

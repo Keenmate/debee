@@ -5,7 +5,7 @@ param (
 	# Parameter help description
 	[string]$Environment,
 	[Parameter(ParameterSetName = "Run")]
-	[ValidateSet("restoreDatabase", "recreateDatabase", "updateDatabase", "preUpdateScripts", "postUpdateScripts", "prepareVersionTable", "execSql", "runTests", "fullService", "updateDebee")]
+	[ValidateSet("restoreDatabase", "recreateDatabase", "updateDatabase", "preUpdateScripts", "postUpdateScripts", "prepareVersionTable", "execSql", "runTests", "fullService", "updateDebee", "checkProject")]
 	[string[]]$Operations,
 	[int]$UpdateStartNumber = -1,
 	[int]$UpdateEndNumber = -1,
@@ -21,6 +21,8 @@ param (
 	[string]$ToVersion,
 	[Parameter(ParameterSetName = "Run")]
 	[switch]$Force,
+	[Parameter(ParameterSetName = "Run")]
+	[switch]$Online,
 	[Parameter(ParameterSetName = "Run")]
 	[switch]$PrintEnv,
 	[Parameter(ParameterSetName = "Run")]
@@ -63,6 +65,8 @@ function Show-DebeeHelp {
 	Write-Host "Run ad-hoc SQL via -Sql or -SqlFile (interactive if neither)"
 	Write-Host "    runTests                     " -NoNewline -ForegroundColor Green
 	Write-Host "Run SQL test files / suites from tests/ (DBTESTSDIR)"
+	Write-Host "    checkProject                 " -NoNewline -ForegroundColor Green
+	Write-Host "Read-only checks of the project (-Online: also the database)"
 	Write-Host "    fullService                  " -NoNewline -ForegroundColor Green
 	Write-Host "recreate + restore + pre/post + update (destructive)"
 	Write-Host "    updateDebee                  " -NoNewline -ForegroundColor Green
@@ -80,6 +84,7 @@ function Show-DebeeHelp {
 	Write-Host "    -Yes, -y                     Skip production confirmation (DBPRODENVIRONMENT=true bypass)"
 	Write-Host "    -ToVersion <version>         Release for updateDebee (default: the latest)"
 	Write-Host "    -Force                       updateDebee: overwrite files changed locally"
+	Write-Host "    -Online                      checkProject: also connect read-only to the selected environment"
 	Write-Host "    -Version, -V                 Print version and exit"
 	Write-Host "    -Help, -h                    Show this help"
 	Write-Host "    -Llm                         Print full CLI reference for LLM/AI assistants and exit"
@@ -155,6 +160,12 @@ OPERATIONS  (comma-separated; default: DBOPERATIONS from the env file, else full
                        locally since the last update, unless --force (copies go to .debee/backup/).
                        Installs the scripts in DEBEESCRIPTS and the features in DEBEEFEATURES.
                        Runs on its own, without other operations.
+  checkProject         Read-only checks: every environment (or only -e): passwords in committed env
+                       files, unknown settings, missing scripts, DEBEEBASEENV / DBOPERATIONS mistakes;
+                       migrations that never run and numbering gaps; extractor warnings and a stale
+                       db-objects.*; tests.json groups, setup files, statements that fight transaction
+                       isolation. --online also connects to the selected environment (version, applied
+                       versions). ERROR / WARNING / NOTE lines; exit 1 on an error.
 
 MIGRATION FILE NAMING
 
@@ -180,6 +191,7 @@ OPTIONS  (PowerShell / Bash + Python)
   -Yes, -y           / -y, --yes              Skip production confirmation (needed for automation when DBPRODENVIRONMENT=true)
   -ToVersion         / --to-version           Release for updateDebee (default: the latest)
   -Force             / --force                updateDebee: overwrite files changed locally
+  -Online            / --online               checkProject: also connect read-only to the selected environment
   -Version, -V       / -V, --version          Print version and exit
   -Help, -h          / -h, --help             Show short help
   -Llm               / --llm                  Print this reference document
@@ -899,6 +911,487 @@ $script:TestDefaultKeys = @("isolation", "always_cleanup", "continue_on_failure"
 $script:TestManifestKeys = $script:TestDefaultKeys + @("name", "description", "inherit_setup")
 
 # Test helper library, created in pg_temp before every test file / suite (PostgreSQL 13+).
+# checkProject: read-only checks of the project, run with Python by Invoke-CheckProject.
+# Keep byte-identical with DEBEE_CHECK_PY in debee.py and debee.sh.
+$DebeeCheckPy = @'
+# debee checkProject: read-only checks of a debee project (Python 3.7+, standard library only)
+# Keep byte-identical with DEBEE_CHECK_PY in debee.py, debee.sh and debee.ps1.
+#   [--environment NAME] [--online] [--no-color]
+# Offline: every environment of the folder (or only NAME), the migrations, the object history and the
+# tests. --online: connects read-only to the one selected environment. Exit 1 when there is an error.
+import argparse
+import fnmatch
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MIGRATION_PATTERN = re.compile(r"^(\d{3})_.*\.sql$", re.IGNORECASE)
+SUITE_FILE_PATTERN = re.compile(r"^(\d{3})_.*\.sql$", re.IGNORECASE)
+KNOWN_KEYS = {
+    "DBDESTDB", "DBCONNECTDB", "DBRECREATESCRIPT", "DBBACKUPFILE", "DBBACKUPTYPE", "DBRESTOREJOBCOUNT",
+    "DBCREATEONRESTORE", "DBUPDATESTARTNUMBER", "DBUPDATEENDNUMBER", "DBPREUPDATESCRIPTS", "DBPOSTUPDATESCRIPTS",
+    "DBVERSIONTABLEFORMATS", "DBVERSIONTABLEOUTPUTFOLDER", "DBVERSIONTABLEFILENAME", "DBDIFFTOOL",
+    "DBADHOCDIRECTORY", "DBPSQLFILE", "DBPGRESTOREFILE", "DBPRODENVIRONMENT", "DBTESTSDIR", "DBOPERATIONS",
+    "DBPSQLVARS", "DEBEESCRIPTS", "DEBEEFEATURES", "DEBEEUPDATECHECK", "DEBEEUPDATEURL", "DEBEEBASEENV",
+}
+OPERATIONS = {"recreateDatabase", "restoreDatabase", "updateDatabase", "preUpdateScripts", "postUpdateScripts",
+              "prepareVersionTable", "execSql", "runTests", "fullService", "updateDebee", "checkProject"}
+ON_VALUES = ("true", "1", "on", "yes")
+SEVERITIES = ("ERROR", "WARNING", "NOTE")
+TRANSACTION_STATEMENT = re.compile(r"^\s*(set\s+(local\s+)?search_path\b|begin\s*;|commit\s*;|rollback\s*;|"
+                                   r"start\s+transaction\b)", re.IGNORECASE)
+VERSION_LINE = re.compile(r"^\s+v(\S+?)(?::(\S+))?\s+\d+ changes?\b")
+
+
+class Report:
+    def __init__(self, color):
+        self.color = color
+        self.findings = {}  # location -> [(severity, message)]
+        self.order = []
+
+    def add(self, location, severity, message):
+        if location not in self.findings:
+            self.findings[location] = []
+            self.order.append(location)
+        if (severity, message) not in self.findings[location]:
+            self.findings[location].append((severity, message))
+
+    def count(self, severity):
+        return sum(1 for items in self.findings.values() for s, _ in items if s == severity)
+
+    def paint(self, severity, text):
+        codes = {"ERROR": "0;31", "WARNING": "1;33"}
+        return "\033[" + codes[severity] + "m" + text + "\033[0m" if self.color and severity in codes else text
+
+    def print(self, header):
+        print(header)
+        for location in self.order:
+            items = sorted(self.findings[location], key=lambda item: SEVERITIES.index(item[0]))
+            print("")
+            print(location)
+            for severity, message in items:
+                print("  " + self.paint(severity, severity.ljust(8)) + " " + message)
+        errors, warnings, notes = (self.count(s) for s in SEVERITIES)
+        print("")
+        summary = "Summary: %d error%s, %d warning%s, %d note%s" % (
+            errors, "" if errors == 1 else "s", warnings, "" if warnings == 1 else "s", notes, "" if notes == 1 else "s")
+        print(self.paint("ERROR" if errors else "WARNING" if warnings else "NOTE", summary))
+
+
+# --- env files ----------------------------------------------------------------------------------
+
+def read_env_file(path):
+    """{key: value} with debee's rules: split at the first =, trim, remove one pair of matching quotes"""
+    values = {}
+    for line in Path(path).read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key:
+            values[key] = value
+    return values
+
+
+def env_file_names(name):
+    return ("debee.%s.env" % name, ".debee.%s.env" % name) if name else ("debee.env", ".debee.env")
+
+
+def env_chain(env_file):
+    """[files root first] or an error message (loop, missing base)"""
+    chain = [env_file]
+    while True:
+        base = read_env_file(chain[-1]).get("DEBEEBASEENV", "")
+        if not base:
+            return list(reversed(chain)), None
+        if base in chain:
+            return None, "DEBEEBASEENV loop: " + " -> ".join(chain + [base])
+        if not Path(base).is_file():
+            return None, "DEBEEBASEENV names %s, which does not exist" % base
+        chain.append(base)
+
+
+def discover_environments():
+    names = set()
+    for path in Path(".").iterdir():
+        match = re.match(r"^\.?debee(?:\.(.+))?\.env$", path.name)
+        if path.is_file() and match:
+            names.add(match.group(1) or "")
+    return sorted(names)
+
+
+def script_list(value):
+    return [item.strip() for item in (value or "").split(";") if item.strip()]
+
+
+def referenced_scripts():
+    """Every script any env file of the folder names (recreate, pre- and post-update), as project paths"""
+    referenced = set()
+    for path in Path(".").iterdir():
+        if path.is_file() and re.match(r"^\.?debee(?:\..+)?\.env$", path.name):
+            values = read_env_file(path)
+            for script in [values.get("DBRECREATESCRIPT", "")] + script_list(values.get("DBPREUPDATESCRIPTS")) +                     script_list(values.get("DBPOSTUPDATESCRIPTS")):
+                if script:
+                    referenced.add(Path(script).as_posix().lstrip("./"))
+    return referenced
+
+
+# --- git ------------------------------------------------------------------------------------------
+
+def git(*args):
+    try:
+        result = subprocess.run(["git"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                universal_newlines=True, encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return result
+
+
+def in_git_repository():
+    result = git("rev-parse", "--is-inside-work-tree")
+    return result is not None and result.returncode == 0 and result.stdout.strip() == "true"
+
+
+def is_tracked(path):
+    result = git("ls-files", "--error-unmatch", "--", path)
+    return result is not None and result.returncode == 0
+
+
+def is_ignored(path):
+    result = git("check-ignore", "-q", "--", path)
+    return result is not None and result.returncode == 0
+
+
+def last_commit_time(*paths):
+    result = git("log", "-1", "--format=%ct", "--", *paths)
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        return None
+    return int(result.stdout.strip())
+
+
+# --- checks ---------------------------------------------------------------------------------------
+
+def check_environment(report, name, use_git, migration_numbers):
+    """One environment: its committed file with the DEBEEBASEENV chain, then its local file."""
+    env_file, local_file = env_file_names(name)
+    label = "-e " + name if name else "default"
+    values, sources = {}, {}
+    if not Path(env_file).is_file():
+        report.add(local_file, "ERROR", "%s has no %s, so a run with %s stops ('Could not find %s')"
+                   % (local_file, env_file, label, env_file))
+        files = [local_file]
+    else:
+        chain, problem = env_chain(env_file)
+        if problem:
+            report.add(env_file, "ERROR", problem)
+            return None
+        files = chain + ([local_file] if Path(local_file).is_file() else [])
+    for path in files:
+        for key, value in read_env_file(path).items():
+            values[key] = value
+            sources[key] = path
+
+    for path in files:
+        local = Path(path).name.startswith(".")
+        if use_git:
+            tracked = is_tracked(path)
+            if local and tracked:
+                report.add(path, "ERROR", "a local file is committed: it is meant for passwords and machine paths")
+            elif not tracked and not is_ignored(path):
+                report.add(path, "ERROR" if local else "WARNING",
+                           "neither committed nor ignored by git: add %s to .gitignore" % path if local else
+                           "neither committed nor ignored by git: commit it (or rename it to .%s if it is local)" % path)
+            if tracked:
+                for key, value in read_env_file(path).items():
+                    if "PASSWORD" in key.upper() and value:
+                        report.add(path, "ERROR", "%s is set in a file git tracks: move it to the local .debee*.env "
+                                                  "and change the password (git history keeps it)" % key)
+
+    psql_vars = {item.strip() for item in values.get("DBPSQLVARS", "").split(";") if item.strip()}
+    scripts = [values.get("DBRECREATESCRIPT", "")] + script_list(values.get("DBPREUPDATESCRIPTS")) + \
+        script_list(values.get("DBPOSTUPDATESCRIPTS"))
+    script_text = ""
+    for script in scripts:
+        if script and Path(script).is_file():
+            script_text += Path(script).read_text(encoding="utf-8", errors="replace")
+    for key, source in sources.items():
+        upper = key.upper()
+        if upper.startswith("PG") or key in KNOWN_KEYS or key in psql_vars or key in script_text:
+            continue
+        if upper.startswith("DB") or upper.startswith("DEBEE"):
+            report.add(source, "WARNING", "unknown setting %s: a typo? (debee does not use it, no DBPSQLVARS entry "
+                                          "and no script reads it)" % key)
+
+    if not values.get("DBDESTDB"):
+        report.add(sources.get("DBDESTDB", files[0]), "ERROR", "DBDESTDB is empty (%s): most operations need it" % label)
+    for key in ("DBRECREATESCRIPT",):
+        if values.get(key) and not Path(values[key]).is_file():
+            report.add(sources[key], "ERROR", "%s names %s, which does not exist" % (key, values[key]))
+    for key in ("DBPREUPDATESCRIPTS", "DBPOSTUPDATESCRIPTS"):
+        for script in script_list(values.get(key)):
+            if not Path(script).is_file():
+                report.add(sources[key], "ERROR", "%s names %s, which does not exist" % (key, script))
+    for key in ("DBTESTSDIR", "DBADHOCDIRECTORY"):
+        if values.get(key) and not Path(values[key]).is_dir():
+            report.add(sources[key], "WARNING", "%s names the folder %s, which does not exist" % (key, values[key]))
+    if values.get("DBBACKUPFILE") and not Path(values["DBBACKUPFILE"]).exists():
+        report.add(sources["DBBACKUPFILE"], "NOTE", "DBBACKUPFILE %s is not on this machine (%s)"
+                   % (values["DBBACKUPFILE"], label))
+    for operation in [item.strip() for item in values.get("DBOPERATIONS", "").split(",") if item.strip()]:
+        if operation not in OPERATIONS:
+            report.add(sources["DBOPERATIONS"], "ERROR", "DBOPERATIONS: unknown operation %s" % operation)
+    if values.get("DBPRODENVIRONMENT", "").strip().lower() in ON_VALUES and values.get("DBRECREATESCRIPT"):
+        report.add(sources["DBRECREATESCRIPT"], "WARNING", "a production environment with a recreate script: "
+                                                           "fullService would drop the production database")
+    for key in ("DBUPDATESTARTNUMBER", "DBUPDATEENDNUMBER"):
+        value = values.get(key, "").strip()
+        if not value:
+            continue
+        if not value.isdigit():
+            report.add(sources[key], "ERROR", "%s=%s is not a number" % (key, value))
+        elif key == "DBUPDATESTARTNUMBER" and migration_numbers and int(value) > max(migration_numbers):
+            report.add(sources[key], "WARNING", "DBUPDATESTARTNUMBER=%s is above the newest migration (%03d): "
+                                                "updateDatabase runs nothing (DBOPERATIONS names the steps instead)"
+                       % (value, max(migration_numbers)))
+    return values
+
+
+def check_migrations(report, migration_numbers):
+    location = "migrations"
+    referenced = referenced_scripts()
+    for path in sorted(Path(".").iterdir()):
+        name = path.name
+        if not path.is_file() or not name.lower().endswith(".sql") or not name[:1].isdigit():
+            continue
+        if MIGRATION_PATTERN.match(name) or name in referenced:
+            continue
+        report.add(location, "WARNING", "%s looks like a migration but is not NNN_*.sql, so it never runs "
+                                        "(and no env file names it)" % name)
+    numbers = sorted(set(migration_numbers))
+    missing = [n for n in range(numbers[0], numbers[-1] + 1) if n not in numbers] if numbers else []
+    if missing:
+        ranges, start = [], missing[0]
+        for previous, current in zip(missing, missing[1:] + [None]):
+            if current != previous + 1:
+                ranges.append("%03d" % start if start == previous else "%03d-%03d" % (start, previous))
+                start = current
+        report.add(location, "NOTE", "numbers without a migration: " + ", ".join(ranges))
+
+
+def run_extractor(report, environment_values):
+    """extract-db-objects.py --versions with the environment's settings: its warnings and the versions"""
+    if not Path("extract-db-objects.py").is_file():
+        return None
+    env = dict(os.environ)
+    env.update(environment_values or {})
+    env["DBDIFFTOOL"] = ""
+    try:
+        result = subprocess.run([sys.executable, "extract-db-objects.py", "--versions"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env, universal_newlines=True, encoding="utf-8",
+                                errors="replace")
+    except OSError as error:
+        report.add("object history", "WARNING", "extract-db-objects.py did not run: %s" % error)
+        return None
+    for line in result.stderr.splitlines():
+        if line.startswith("Warning:"):
+            report.add("object history", "WARNING", line[len("Warning:"):].strip())
+        elif line.startswith("Error:"):
+            report.add("object history", "ERROR", line[len("Error:"):].strip())
+    versions = []
+    for line in result.stdout.splitlines():
+        match = VERSION_LINE.match(line)
+        if match:
+            versions.append((match.group(2) or "main", match.group(1)))
+    return versions
+
+
+def check_version_table(report, values, use_git):
+    folder = values.get("DBVERSIONTABLEOUTPUTFOLDER") or "."
+    base = values.get("DBVERSIONTABLEFILENAME") or "db-objects"
+    newest = last_commit_time("[0-9][0-9][0-9]_*.sql") if use_git else None
+    for extension in ("json", "md", "csv", "html"):
+        path = (Path(folder) / ("%s.%s" % (base, extension))).as_posix()
+        if not Path(path).is_file() or not use_git or not is_tracked(path):
+            continue
+        committed = last_commit_time(path)
+        if newest and committed and committed < newest:
+            report.add("object history", "WARNING", "%s was committed before the newest migration: regenerate it "
+                                                     "with prepareVersionTable (or stop committing it)" % path)
+
+
+def suite_isolation(defaults, manifest):
+    return manifest.get("isolation", defaults.get("isolation", "none"))
+
+
+def name_matches(name, pattern):
+    if any(c in pattern for c in "*?["):
+        return fnmatch.fnmatchcase(name, pattern)
+    return pattern in name
+
+
+def check_tests(report, tests_dir):
+    location = "tests (%s)" % tests_dir
+    if not Path(tests_dir).is_dir():
+        return
+    config = {}
+    if (Path(tests_dir) / "tests.json").is_file():
+        try:
+            config = json.loads((Path(tests_dir) / "tests.json").read_text(encoding="utf-8"))
+        except ValueError as error:
+            report.add(location, "ERROR", "tests.json is not valid JSON: %s" % error)
+    defaults = config.get("defaults", {}) if isinstance(config.get("defaults"), dict) else {}
+    groups = config.get("groups", {}) if isinstance(config.get("groups"), dict) else {}
+    items = sorted(p.name for p in Path(tests_dir).iterdir()
+                   if p.name.startswith("test_") and (p.is_dir() or p.name.endswith(".sql")))
+
+    for setup in defaults.get("setup", []) or []:
+        if not (Path(tests_dir) / setup).is_file():
+            report.add(location, "ERROR", "tests.json defaults: setup file %s does not exist" % setup)
+    for name in config.get("order", []) or []:
+        if name not in items:
+            report.add(location, "WARNING", "tests.json order names %s, which does not exist" % name)
+    grouped = set()
+    for group, terms in groups.items():
+        for term in terms if isinstance(terms, list) else []:
+            term = term.strip()
+            negated = term.startswith("!")
+            term = term.lstrip("!").strip()
+            if term.startswith("@"):
+                if term[1:] not in groups:
+                    report.add(location, "ERROR", "group %s: @%s is not a group" % (group, term[1:]))
+                continue
+            suite_term = term.split("/", 1)[0]
+            hits = [item for item in items if item == suite_term] or \
+                [item for item in items if name_matches(item, suite_term)]
+            if not hits:
+                report.add(location, "WARNING", "group %s: %s matches no test" % (group, term))
+            elif not negated:
+                grouped.update(hits)
+    ungrouped = [item for item in items if item not in grouped]
+    if groups and ungrouped:
+        report.add(location, "NOTE", "in no group (only 'all' runs them): " + ", ".join(ungrouped))
+
+    for item in items:
+        suite = Path(tests_dir) / item
+        if not suite.is_dir():
+            continue
+        manifest = {}
+        if (suite / "test.json").is_file():
+            try:
+                manifest = json.loads((suite / "test.json").read_text(encoding="utf-8"))
+            except ValueError as error:
+                report.add(location, "ERROR", "%s/test.json is not valid JSON: %s" % (item, error))
+        for setup in manifest.get("setup", []) or []:
+            if not (Path(tests_dir) / setup).is_file():
+                report.add(location, "ERROR", "%s: setup file %s does not exist" % (item, setup))
+        transaction = suite_isolation(defaults, manifest) == "transaction"
+        for path in sorted(suite.iterdir()):
+            if not path.is_file() or path.name == "test.json":
+                continue
+            match = SUITE_FILE_PATTERN.match(path.name)
+            if not match:
+                report.add(location, "WARNING", "%s/%s is not NNN_*.sql: runTests skips it" % (item, path.name))
+                continue
+            if not transaction:
+                continue
+            if int(match.group(1)) >= 900:
+                report.add(location, "WARNING", "%s/%s: a cleanup file runs after the rollback and commits; with "
+                                                "transaction isolation there is nothing to clean up" % (item, path.name))
+            for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if TRANSACTION_STATEMENT.match(line.split("--", 1)[0]):
+                    report.add(location, "WARNING", "%s/%s:%d: %s inside transaction isolation (the runner owns the "
+                                                    "transaction and the search_path)" % (item, path.name, number,
+                                                                                          line.strip()))
+
+
+def psql_query(values, sql):
+    env = dict(os.environ)
+    env.update(values)
+    env["PGDATABASE"] = values.get("DBDESTDB", "")
+    psql = values.get("DBPSQLFILE") or "psql"
+    try:
+        result = subprocess.run([psql, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, universal_newlines=True,
+                                encoding="utf-8", errors="replace")
+    except OSError as error:
+        return None, str(error)
+    if result.returncode != 0:
+        return None, (result.stderr.strip().splitlines() or ["psql exit %d" % result.returncode])[0]
+    return result.stdout, None
+
+
+def check_online(report, name, values, file_versions):
+    location = "database (%s)" % ("-e " + name if name else "default")
+    if values.get("DBPRODENVIRONMENT", "").strip().lower() in ON_VALUES:
+        print("checkProject: connecting read-only to a production environment (%s)" % values.get("DBDESTDB", ""))
+    output, error = psql_query(values, "select current_setting('server_version_num')")
+    if error:
+        report.add(location, "ERROR", "cannot connect to %s: %s" % (values.get("DBDESTDB", ""), error))
+        return
+    version = int(output.strip() or 0)
+    if version < 130000:
+        report.add(location, "WARNING", "PostgreSQL %d: the runTests helpers need 13+" % version)
+    output, error = psql_query(values, "select coalesce(json_agg(json_build_array(component, version, "
+                                       "execution_finished is not null)), '[]') from __version")
+    if error or file_versions is None:
+        return
+    applied = {(row[0], row[1]): row[2] for row in json.loads(output.strip() or "[]")}
+    unfinished = ["%s (%s)" % (v, c) for (c, v), finished in applied.items() if not finished]
+    if unfinished:
+        report.add(location, "WARNING", "started but never finished (stop_version_update): " + ", ".join(unfinished))
+    pending = ["v%s%s" % (v, "" if c == "main" else ":" + c) for c, v in file_versions if (c, v) not in applied]
+    if pending:
+        report.add(location, "NOTE", "%d version%s in the files not applied here: %s" % (
+            len(pending), "" if len(pending) == 1 else "s", ", ".join(pending[:10]) + (" ..." if len(pending) > 10 else "")))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="checkProject")
+    parser.add_argument("--environment", default="")
+    parser.add_argument("--online", action="store_true")
+    parser.add_argument("--no-color", action="store_true")
+    arguments = parser.parse_args(argv)
+    color = sys.stdout.isatty() and not arguments.no_color and not os.environ.get("NO_COLOR")
+    report = Report(color)
+    use_git = in_git_repository()
+
+    migration_numbers = [int(MIGRATION_PATTERN.match(p.name).group(1)) for p in Path(".").iterdir()
+                         if p.is_file() and MIGRATION_PATTERN.match(p.name)]
+    names = [arguments.environment] if arguments.environment else discover_environments()
+    selected_values = None
+    for name in names:
+        values = check_environment(report, name, use_git, migration_numbers)
+        if name == arguments.environment:
+            selected_values = values
+    if not arguments.environment and "" not in names:
+        report.add("environments", "WARNING", "no debee.env: a run without -e stops")
+    check_migrations(report, migration_numbers)
+    file_versions = run_extractor(report, selected_values)
+    if selected_values is not None:
+        check_version_table(report, selected_values, use_git)
+        check_tests(report, selected_values.get("DBTESTSDIR") or "tests")
+        if arguments.online:
+            check_online(report, arguments.environment, selected_values, file_versions)
+    if not use_git:
+        report.add("project", "NOTE", "not a git repository (or no git): the checks of committed files were skipped")
+
+    header = "checkProject: %d environment%s, %d migrations%s" % (
+        len(names), "" if len(names) == 1 else "s", len(migration_numbers),
+        ", online: " + ("-e " + arguments.environment if arguments.environment else "default") if arguments.online else "")
+    report.print(header)
+    return 1 if report.count("ERROR") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'@
+
 # Keep byte-identical with DEBEE_TEST_HELPERS_SQL in debee.py and debee.sh.
 $script:DebeeTestHelpersSql = @'
 -- debee test helpers (pg_temp, PostgreSQL 13+)
@@ -2548,6 +3041,9 @@ if ($Operations -notcontains "updateDebee") {
 	if ($ToVersion) { Write-Host "Warning: -ToVersion only applies to updateDebee, ignored" -ForegroundColor Yellow }
 	if ($Force) { Write-Host "Warning: -Force only applies to updateDebee, ignored" -ForegroundColor Yellow }
 }
+if ($Online -and $Operations -notcontains "checkProject") {
+	Write-Host "Warning: -Online only applies to checkProject, ignored" -ForegroundColor Yellow
+}
 
 if (-not (Test-Path $envFilePath)) {
 	Write-Host "Error: Could not find $envFilePath" -ForegroundColor Red
@@ -2600,9 +3096,38 @@ if ($UpdateEndNumber -eq -1 -and [int]$Env:DBUPDATEENDNUMBER -ge 1) {
 }
 
 # Production confirmation
+# checkProject: $DebeeCheckPy with Python (every environment, or only -Environment; -Online connects).
+# An error found marks the run failed. Python's lines go straight to the output (no return value).
+function Invoke-CheckProject {
+	$pythonCmd = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
+	if (-not (Get-Command $pythonCmd -ErrorAction SilentlyContinue)) {
+		Write-Host "Error: checkProject needs Python 3 (python3 or python on PATH)" -ForegroundColor Red
+		$script:DebeeFailed = $true
+		return
+	}
+	$checkFile = Join-Path ([System.IO.Path]::GetTempPath()) ("debee-check-" + [guid]::NewGuid().ToString("N") + ".py")
+	try {
+		[System.IO.File]::WriteAllText($checkFile, $DebeeCheckPy, (New-Object System.Text.UTF8Encoding($false)))
+		$checkArguments = @()
+		if (-not [string]::IsNullOrWhiteSpace($Environment)) { $checkArguments += "--environment=$Environment" }
+		if ($Online) { $checkArguments += "--online" }
+		if ($Env:NO_COLOR) { $checkArguments += "--no-color" }
+		$Env:PYTHONIOENCODING = "utf-8"
+		& $pythonCmd $checkFile @checkArguments
+		if ($LASTEXITCODE -ne 0) { $script:DebeeFailed = $true }
+	}
+	finally {
+		Remove-Item -LiteralPath $checkFile -Force -ErrorAction SilentlyContinue
+	}
+}
+
 function Confirm-Production {
 	$prodFlag = if ($Env:DBPRODENVIRONMENT) { $Env:DBPRODENVIRONMENT.Trim().ToLower() } else { "" }
 	if ($prodFlag -ne "true" -and $prodFlag -ne "1") {
+		return
+	}
+	# checkProject only reads
+	if (@($Operations | Where-Object { $_ -ne "checkProject" }).Count -eq 0) {
 		return
 	}
 	if ($Yes) {
@@ -2714,6 +3239,10 @@ foreach ($o in $Operations) {
   "updateDebee" {
 			Write-Info "Performing update debee operation..."
 			Update-Debee -ToVersion $ToVersion -AssumeYes:$Yes -Force:$Force
+  }
+  "checkProject" {
+			Write-Info "Performing check project operation..."
+			Invoke-CheckProject
   }
   "fullService" {
 			Write-Info "Performing full service operation for us, lazy boys..."
