@@ -84,7 +84,7 @@ Migration files must follow the pattern: `XXX_description.sql`
 - `01_test.sql` — prefix is not exactly 3 digits
 - `ALL_TASKS_COMPLETE.md` — wrong extension
 
-Files that don't match the pattern are skipped with an informative message (all three implementations; the extension check is case-insensitive).
+Only `.sql` files are considered (the extension check is case-insensitive): notes such as `063_README.md` next to the migrations are ignored without a message, and so is a `.sql` file that doesn't match the pattern (all three implementations).
 
 Every migration, pre/post-update script, recreate script and `execSql` file runs with psql `ON_ERROR_STOP=1`: the first failing statement stops the file, debee stops at that file and exits with code 1. Later migrations are not run.
 

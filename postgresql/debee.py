@@ -987,10 +987,9 @@ class DebeeOrchestrator:
             if not file_path.is_file():
                 continue
 
+            # only NNN_*.sql counts; anything else (063_README.md, notes) is not debee's business
             match = pattern.match(file_path.name)
-            if not match:
-                self.print_info(f"Skipping file (not matching pattern XXX_*.sql): {file_path.name}")
-            else:
+            if match:
                 prefix = int(match.group(1))
 
                 # Check if within range

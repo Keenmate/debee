@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **`extract-db-objects.py` / `prepareVersionTable` index the pre- and post-update scripts the env file names** (`DBPREUPDATESCRIPTS`, `DBPOSTUPDATESCRIPTS`), whatever their name or folder, in run order: pre-update scripts before the migrations, post-update scripts after them. A script can live in e.g. `global/` and keep a name that says what it is, instead of a `9N_` prefix that looks like part of the numbered update flow. The `9N_*.sql` files of the project folder are indexed only when neither setting is set (as before), so a `9N_` file the env file doesn't name no longer appears in the history. Pre-update scripts were not indexed at all before. A named script inside `DBADHOCDIRECTORY` is indexed once, as a pre/post-update script. Scenario `version-table-scripts`.
 
+- **Migration discovery considers `.sql` files only and ignores everything else without a message.** Notes next to the migrations (`063_README.md`) printed `Skipping file (not matching pattern XXX_*.sql)` on every run; `debee.ps1` even listed misnamed `.sql` files such as `ABC_x.sql`. `NNN_*.sql` files run as before. Scenario `migration-naming`.
+
+### Fixed
+- **`debee.sh` removed the backslashes from env file values**: it trimmed them with `xargs`, which reads `\` as an escape, so `DBPSQLFILE=e:\Programs\pg-bin-17\psql` became `e:Programspg-bin-17psql` (and a value with an apostrophe stopped the run with "unmatched single quote"). It trims with shell parameter expansion now and keeps the value as written.
+- **`debee.ps1` skipped env file lines whose value contains `=`** ("Skipping invalid line", e.g. a URL with a query string) and kept surrounding quotes (`"two words"`). It splits at the first `=` and removes one pair of matching quotes, like `debee.py` / `debee.sh`; it also reads the files as UTF-8 on Windows PowerShell 5.1.
+- All three now remove only a matching pair of quotes around the whole value (`debee.sh` stripped a leading and a trailing quote independently). Scenario `env-values`.
+
 ## [1.6.0] - 2026-12-06
 
 ### Added

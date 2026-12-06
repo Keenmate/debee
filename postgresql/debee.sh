@@ -146,15 +146,17 @@ prepare_environment() {
                 key="${line%%=*}"
                 value="${line#*=}"
 
-                # Remove leading/trailing whitespace
-                key=$(echo "$key" | xargs)
-                value=$(echo "$value" | xargs)
+                # Remove leading/trailing whitespace (CR of CRLF files too). Not with xargs: it
+                # reads \ as an escape (e:\Programs\psql lost its backslashes) and fails on a '
+                key="${key#"${key%%[![:space:]]*}"}"
+                key="${key%"${key##*[![:space:]]}"}"
+                value="${value#"${value%%[![:space:]]*}"}"
+                value="${value%"${value##*[![:space:]]}"}"
 
-                # Remove quotes if present
-                value="${value%\"}"
-                value="${value#\"}"
-                value="${value%\'}"
-                value="${value#\'}"
+                # Remove one pair of matching quotes around the whole value
+                if [[ ${#value} -ge 2 && "${value:0:1}" == "${value: -1}" && ( "${value:0:1}" == '"' || "${value:0:1}" == "'" ) ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
 
                 # Set environment variable
                 set_env_var "$key" "$value"
@@ -208,8 +210,8 @@ get_files_by_numeric_prefix() {
             continue
         fi
 
+        # only NNN_*.sql counts; anything else (063_README.md, notes) is not debee's business
         if [[ ! "$file" =~ ^[0-9]{3}_.*\.[sS][qQ][lL]$ ]]; then
-            print_info "Skipping file (not matching pattern XXX_*.sql): $file" >&2
             continue
         fi
 

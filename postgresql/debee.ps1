@@ -465,16 +465,21 @@ function Prepare-Environment {
 		Write-Info "Loading environment from $envFilePath"
 		$script:CurrentEnvFile = $envFilePath
 		# Read the file line by line
-		$lines = Get-Content $envFilePath
+		$lines = Get-Content -LiteralPath $envFilePath -Encoding UTF8
 
 		foreach ($line in $lines) {
 			# Skip empty lines and lines that are comments
 			if (-not [string]::IsNullOrWhiteSpace($line) -and -not $line.Trim().StartsWith("#")) {
-				# Split the line into key and value
-				$pair = $line -split '='
-				if ($pair.Length -eq 2) {
+				# Split at the first = only: a value may contain = (a URL with a query string)
+				$pair = $line -split '=', 2
+				if ($pair.Length -eq 2 -and $pair[0].Trim()) {
 					$key = $pair[0].Trim()
 					$value = $pair[1].Trim()
+
+					# Remove one pair of matching quotes around the whole value
+					if ($value.Length -ge 2 -and $value[0] -eq $value[-1] -and ($value[0] -eq '"' -or $value[0] -eq "'")) {
+						$value = $value.Substring(1, $value.Length - 2)
+					}
 
 					# Set the environment variable
 					Set-EnvVar -key $key -value $value
@@ -528,9 +533,9 @@ function Get-FilesByNumericPrefix {
 
 	# Iterate through each file
 	foreach ($file in $files) {
-		# Skip files that don't match pattern: 3 digits + underscore + name + .sql extension
+		# only NNN_*.sql counts (3 digits + underscore + name + .sql); anything else (063_README.md,
+		# notes) is not debee's business
 		if ($file.Name -notmatch '^\d{3}_.*\.sql$') {
-			Write-Info "Skipping file (not matching pattern XXX_*.sql): $($file.Name)"
 			continue
 		}
 

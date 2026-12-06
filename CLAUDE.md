@@ -75,7 +75,7 @@ The `Get-FilesByNumericPrefix` function in `debee.ps1` (same rules in `debee.py`
 1. Uses `Get-ChildItem -Filter "???_*"` for initial file discovery
 2. Validates files match `^\d{3}_.*\.sql$` pattern
 3. Extracts numeric prefix and checks against range
-4. Skips files that don't match pattern with informative message
+4. Ignores everything else without a message (since 1.7.0: only `.sql` files are considered, so notes like `063_README.md` next to the migrations stay quiet)
 
 ## Testing Changes
 The sibling project `../debee-database` is the test bed: scenario folders run against all three

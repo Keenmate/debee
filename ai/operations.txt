@@ -72,8 +72,8 @@ Invalid:
   01_test.sql           ← prefix is not exactly 3 digits
   ALL_TASKS_COMPLETE.md ← wrong extension
 
-Files not matching pattern are skipped with informative message (all three implementations,
-extension case-insensitive).
+Only .sql files are considered (extension case-insensitive); anything else (README.md, notes) is
+ignored without a message, and so is a .sql file that doesn't match the pattern (all three).
 Every migration / pre / post / recreate / execSql file runs with psql ON_ERROR_STOP=1: the first
 failing statement stops the file, debee stops there and exits 1; later migrations do not run.
 Validated with regex: ^\d{3}_.*\.sql$
