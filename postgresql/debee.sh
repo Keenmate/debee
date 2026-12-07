@@ -3,7 +3,7 @@
 # Debee - PostgreSQL Migration Orchestrator (Bash Version)
 # Pure orchestration script - all database logic lives in external SQL files
 
-DEBEE_VERSION="1.8.0-rc1"
+DEBEE_VERSION="1.8.0-rc2"
 
 set -e  # Exit on error
 
@@ -1217,7 +1217,7 @@ IFS= read -r -d '' DEBEE_INVESTIGATE_PY <<'DEBEE_INVESTIGATE_EOF' || true
 # files). Without --file: the files in DBINVESTIGATIONS. Results: DBINVESTIGATIONRUNSDIRECTORY (default
 # investigations/runs)/<file stem>/<YYYY-MM-DD_HHMMSS>_<environment>/ and a zip next to it. Each step runs in its
 # own psql session, read-only unless it is marked writes (those run only with --allow-writes). Exit 1 when a step
-# failed, 2 when a file cannot be read.
+# failed, 2 when a file cannot be read, 130 when interrupted (the results so far are stored).
 import argparse
 import csv
 import datetime
@@ -1225,7 +1225,9 @@ import hashlib
 import io
 import json
 import os
+import mmap
 import re
+import secrets
 import socket
 import statistics
 import subprocess
@@ -1241,13 +1243,25 @@ TRAILING_COMMENT = re.compile(r"\s+--(\s.*)?$")
 STEP_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DURATION = re.compile(r"^\d+(ms|s|min|h)?$")
-FILE_DIRECTIVES = ("investigation", "description", "param", "timeout", "lock-timeout", "rows", "mask")
-FIELD_SEPARATOR, RECORD_SEPARATOR, NULL_MARK = "\x1f", "\x00", "\x02"
+FILE_DIRECTIVES = ("investigation", "description", "param", "timeout", "lock-timeout", "rows", "mask", "on-error")
 RUN_MARK = re.compile(r"^@@debee:run (\d+)@@$")
+END_MARK = "@@debee:end@@"
 TIME_LINE = re.compile(r"^Time: ([0-9.,]+) ms")
-FOOTER = re.compile(r"^\((\d+) rows?\)$")
+# psql's footer "(N rows)" (any language); it only ends a result set when N is the number of rows read
+FOOTER = re.compile(rb"\((\d+) [^()\r\n]{1,40}\)\r?(?:\n|$)")
 COMMAND_TAG = re.compile(r"^[A-Z][A-Z ]*[A-Z](?: \d+)*$")
 PSQL_LOCATION = re.compile(r"^psql:[^\n]*?:(\d+): ")
+SQLSTATE = re.compile(r"^(\w+):  ([0-9A-Z]{5}): ")
+KEPT_MESSAGES, KEPT_OUTPUT = 200, 200
+DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+META = re.compile(r"\\([A-Za-z_!?]+|\\)?")
+SENDS_QUERY = ("g", "gx", "gset", "gexec", "gdesc", "crosstabview", "watch")
+NOT_READ_ONLY_META = {"c": "opens a session outside the read-only transaction",
+                      "connect": "opens a session outside the read-only transaction",
+                      "gexec": "runs statements that are not checked", "i": "runs a file that is not checked",
+                      "include": "runs a file that is not checked", "ir": "runs a file that is not checked",
+                      "include_relative": "runs a file that is not checked"}
 SETTINGS = ("shared_buffers", "effective_cache_size", "work_mem", "maintenance_work_mem", "random_page_cost",
             "seq_page_cost", "effective_io_concurrency", "default_statistics_target", "max_parallel_workers_per_gather",
             "max_parallel_workers", "max_worker_processes", "max_connections", "jit", "autovacuum", "track_io_timing",
@@ -1277,23 +1291,18 @@ class Step:
     def __init__(self, number, name, line):
         self.number, self.name, self.line = number, name, line
         self.explain = None  # "analyze" / "plan"
-        self.repeat, self.metric, self.writes = 1, False, False
+        self.repeat, self.metric, self.writes, self.required = 1, False, False, False
         self.timeout = self.rows = None
         self.mask = []
         self.lines = []  # (file line, text)
+        self.open_statement = False  # the last statement has no ';' (set by check_sql)
 
     def sql(self):
         """The step's SQL with a closing ';' (psql would join an unterminated statement with what follows)"""
         lines = [text for _, text in self.lines]
         while lines and not lines[-1].strip():
             lines.pop()
-        for index in range(len(lines) - 1, -1, -1):
-            code = lines[index].split("--", 1)[0].rstrip()
-            if code:
-                if not code.endswith(";"):
-                    lines[index] = code + ";" + lines[index][len(code):]
-                break
-        return lines
+        return lines + [";"] if self.open_statement else lines
 
 
 class Investigation:
@@ -1304,7 +1313,9 @@ class Investigation:
         self.params = {}  # name -> value, in file order
         self.timeout, self.lock_timeout, self.rows = DEFAULTS["timeout"], DEFAULTS["lock-timeout"], DEFAULTS["rows"]
         self.mask = []
+        self.on_error = "continue"
         self.preamble = []  # (file line, text): SQL before the first step, run at the start of every step
+        self.preamble_open = False
         self.steps = []
 
 
@@ -1334,7 +1345,7 @@ def parse_step_options(step, tokens, where):
             step.explain = "plan" if value else "analyze"
         elif key == "repeat":
             step.repeat = parse_count(value, where + " repeat", 1)
-        elif key in ("metric", "writes") and not value:
+        elif key in ("metric", "writes", "required") and not value:
             setattr(step, key, True)
         elif key == "timeout" and value:
             step.timeout = parse_duration(value, where + " timeout")
@@ -1344,7 +1355,137 @@ def parse_step_options(step, tokens, where):
             step.mask = split_list(value)
         else:
             raise InvestigationError("%s: unknown step option %r (explain, explain=plan, repeat=N, metric, writes, "
-                                     "timeout=, rows=, mask=)" % (where, token))
+                                     "required, timeout=, rows=, mask=)" % (where, token))
+
+
+def scan_sql(lines):
+    """Statements (line, first words), psql meta-commands (line, name), whether the last statement is still open
+    and an unterminated quote / comment (kind, line) -- the way psql's lexer splits the text"""
+    statements, metas = [], []
+    words, word_line, content = [], None, False
+    state, opened, tag, depth = None, None, None, 0
+    for number, text in lines:
+        i, n = 0, len(text)
+        while i < n:
+            c = text[i]
+            if state in ("quote", "equote", "ident"):
+                close = '"' if state == "ident" else "'"
+                if state == "equote" and c == "\\":
+                    i += 2
+                elif c == close and text.startswith(close * 2, i):
+                    i += 2
+                else:
+                    state = None if c == close else state
+                    i += 1
+                continue
+            if state == "dollar":
+                end = text.find(tag, i)
+                if end < 0:
+                    break
+                state, i = None, end + len(tag)
+                continue
+            if state == "comment":
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                    state = None if depth == 0 else state
+                else:
+                    i += 1
+                continue
+            if text.startswith("--", i):
+                break
+            if text.startswith("/*", i):
+                state, opened, depth, i = "comment", number, 1, i + 2
+                continue
+            after_word = i > 0 and (text[i - 1].isalnum() or text[i - 1] in "_$")
+            if c == "'":
+                escaped = i > 0 and text[i - 1] in "eE" and not (i > 1 and (text[i - 2].isalnum() or text[i - 2] == "_"))
+                state, opened, content, i = "equote" if escaped else "quote", number, True, i + 1
+                continue
+            if c == '"':
+                state, opened, content, i = "ident", number, True, i + 1
+                continue
+            if c == "$" and not after_word and DOLLAR_TAG.match(text, i):
+                tag = DOLLAR_TAG.match(text, i).group(0)
+                state, opened, content, i = "dollar", number, True, i + len(tag)
+                continue
+            if c == "\\":
+                name = META.match(text, i).group(1) or ""
+                metas.append((number, name))
+                if name in SENDS_QUERY:
+                    if content:
+                        statements.append((word_line, words))
+                    words, content = [], False
+                break  # a meta-command's arguments run to the end of the line
+            if c == ";":
+                if content:
+                    statements.append((word_line, words))
+                words, content, i = [], False, i + 1
+                continue
+            match = WORD.match(text, i) if not after_word else None
+            if match:
+                if not content:
+                    word_line = number
+                if len(words) < 8:
+                    words.append(match.group(0).lower())
+                content, i = True, match.end()
+                continue
+            if not c.isspace():
+                if not content:
+                    word_line = number
+                content = True
+            i += 1
+    if content:
+        statements.append((word_line, words))
+    kinds = {"quote": "quoted string '", "equote": "quoted string E'", "ident": 'quoted identifier "',
+             "dollar": "dollar-quoted string %s" % tag, "comment": "/* comment"}
+    return {"statements": statements, "metas": metas, "open": content,
+            "unterminated": (kinds[state], opened) if state else None}
+
+
+def read_only_problem(scan):
+    """(line, what, why) of the first statement / meta-command that would leave a read-only transaction"""
+    for line, words in scan["statements"]:
+        w = words + [""] * 8
+        if w[0] in ("commit", "end", "abort") or (w[0] == "rollback" and w[1] != "to") or \
+                (w[0] == "prepare" and w[1] == "transaction"):
+            return line, w[0] if w[0] != "prepare" else "prepare transaction", "ends the read-only transaction"
+        if w[0] in ("set", "reset"):
+            target = w[2] if w[1] in ("session", "local") else w[1]
+            if target in ("default_transaction_read_only", "transaction_read_only", "characteristics"):
+                return line, "%s %s" % (w[0], target), "switches the read-only mode"
+            if target == "transaction" and "write" in w:
+                return line, "set transaction read write", "switches the read-only mode"
+    for line, name in scan["metas"]:
+        if name in NOT_READ_ONLY_META:
+            return line, "\\" + name, NOT_READ_ONLY_META[name]
+    return None
+
+
+def check_sql(investigation):
+    """Unterminated quotes / comments anywhere and statements that leave the read-only transaction in steps that
+    are not marked writes (the preamble runs in those too) make the file unusable"""
+    path = investigation.path.as_posix()
+    parts = [(None, investigation.preamble)] + [(step, step.lines) for step in investigation.steps]
+    for step, lines in parts:
+        scan = scan_sql(lines)
+        label = "the SQL before the first step" if step is None else "step %s" % step.name
+        if scan["unterminated"]:
+            kind, line = scan["unterminated"]
+            raise InvestigationError("%s:%d: %s: unterminated %s" % (path, line, label, kind))
+        if step is None:
+            investigation.preamble_open = scan["open"]
+        else:
+            step.open_statement = scan["open"]
+            if not scan["statements"] and not scan["metas"]:
+                raise InvestigationError("%s:%d: step %s has no SQL" % (path, step.line, step.name))
+        if step is None or not step.writes:
+            problem = read_only_problem(scan)
+            if problem:
+                line, what, why = problem
+                raise InvestigationError("%s:%d: %s: %s %s; only a step marked writes may do that"
+                                         % (path, line, label, what, why))
 
 
 def parse_investigation(path):
@@ -1394,11 +1535,13 @@ def parse_investigation(path):
             investigation.rows = parse_count(value, where, 0)
         elif name == "mask":
             investigation.mask += split_list(value)
+        elif name == "on-error":
+            if value not in ("continue", "stop"):
+                raise InvestigationError("%s: -- debee:on-error continue or stop, not %r" % (where, value))
+            investigation.on_error = value
     if not investigation.steps:
         raise InvestigationError("%s: no -- debee:step" % path.as_posix())
-    for step in investigation.steps:
-        if not any(text.split("--", 1)[0].strip() for _, text in step.lines):
-            raise InvestigationError("%s:%d: step %s has no SQL" % (path.as_posix(), step.line, step.name))
+    check_sql(investigation)
     return investigation
 
 
@@ -1412,14 +1555,18 @@ def psql_env():
     env = dict(os.environ)
     env["PGDATABASE"] = os.environ.get("DBDESTDB") or os.environ.get("PGDATABASE", "")
     env["PGAPPNAME"] = "debee investigate"
+    # the step files are UTF-8 whatever the database's encoding; psql's own texts (Time:, the footer) in English
+    env["PGCLIENTENCODING"] = "UTF8"
+    env["LC_MESSAGES"], env["LANGUAGE"] = "C", "en"
+    env.setdefault("PGCONNECT_TIMEOUT", "10")
     return env
 
 
 def psql_json(sql):
     try:
         result = subprocess.run([psql_command(), "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=psql_env(),
-                                universal_newlines=True, encoding="utf-8", errors="replace")
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=psql_env(), universal_newlines=True, encoding="utf-8", errors="replace")
     except OSError as error:
         return None, str(error)
     if result.returncode != 0:
@@ -1436,8 +1583,9 @@ def sql_literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
-def build_script(investigation, step, params, server_version_num):
-    """The psql file of one step and, per line of it, the line of the investigation file it comes from"""
+def build_script(investigation, step, params, server_version_num, marks):
+    """The psql file of one step and, per line of it, the line of the investigation file it comes from. Columns are
+    separated by NUL (no text value contains it), records and NULL by a random mark of this step."""
     lines, origin = [], []
 
     def add(text, line=None):
@@ -1446,11 +1594,13 @@ def build_script(investigation, step, params, server_version_num):
             origin.append(line)
 
     add("\\set QUIET on")
+    add("\\set VERBOSITY verbose")
+    add("\\set FETCH_COUNT 1000")  # psql prints a big result in batches instead of holding all of it
     add("\\pset format unaligned")
-    add("\\pset fieldsep '\\x1f'")
-    add("\\pset recordsep_zero")
+    add("\\pset fieldsep_zero")
+    add("\\pset recordsep '\\x1e%s\\x1e'" % marks["token"])
     add("\\pset footer on")
-    add("\\pset null '\\x02'")
+    add("\\pset null '\\x02%s'" % marks["token"])
     for name, value in params.items():
         add("\\set %s %s" % (name, psql_quote(value)))
     add("set statement_timeout = %s;" % sql_literal(step.timeout or investigation.timeout))
@@ -1460,6 +1610,8 @@ def build_script(investigation, step, params, server_version_num):
         add("begin transaction read only;")
     for line, text in investigation.preamble:
         add(text, line)
+    if investigation.preamble_open:
+        add(";", investigation.preamble[-1][0])
     add("\\set QUIET off")
     sql = step.sql()
     if step.explain:
@@ -1470,70 +1622,106 @@ def build_script(investigation, step, params, server_version_num):
         sql = [prefix + sql[0]] + sql[1:] if sql else sql
     for run in range(1, step.repeat + 1):
         add("\\echo @@debee:run %d@@" % run)
+        add("\\set QUIET on")
         add("\\timing on")
+        add("\\set QUIET off")
         first = step.lines[0][0]
         for offset, text in enumerate(sql):
             lines.append(text)
-            origin.append(first + offset)
+            origin.append(min(first + offset, step.lines[-1][0]))
+        add("\\set QUIET on")
         add("\\timing off")
-    add("\\set QUIET on")
+    add("\\echo " + END_MARK)
     if not step.writes:
         add("rollback;")
     return "\n".join(lines) + "\n", origin
 
 
-def parse_output(text):
-    """psql's stdout -> runs: [{"results": [[header, rows, total]], "times": [ms], "tags": [..]}]"""
-    text = text.replace("\r\n", "\n")
-    runs, position = [], 0
-    current = None
-    while position < len(text):
-        newline = text.find("\n", position)
-        newline = len(text) if newline < 0 else newline
-        record_end = text.find(RECORD_SEPARATOR, position)
-        line = text[position:newline]
-        if record_end < 0 or newline < record_end:
+def parse_output(data, marks, keep):
+    """psql's stdout (bytes or an mmap) -> runs [{"results": [[header, rows, total]], "times", "tags"}], whether the
+    end mark was reached, other output lines (at most KEPT_OUTPUT) and their count. Only the first `keep` rows of a
+    result set are kept (None: all); the rest are counted."""
+    record, null = marks["record"].encode("ascii"), marks["null"]
+    runs, current, ended, other, other_count = [], None, False, [], 0
+    position, size = 0, len(data)
+    while position < size:
+        newline = data.find(b"\n", position)
+        newline = size if newline < 0 else newline
+        header_end = data.find(record, position, newline)
+        if header_end < 0:
+            line = data[position:newline].decode("utf-8", errors="replace").rstrip("\r")
+            position = newline + 1
             match = RUN_MARK.match(line)
             if match:
                 current = {"results": [], "times": [], "tags": []}
                 runs.append(current)
+            elif line == END_MARK:
+                ended = True
             elif current is not None and TIME_LINE.match(line):
                 current["times"].append(float(TIME_LINE.match(line).group(1).replace(",", ".")))
             elif current is not None and COMMAND_TAG.match(line):
                 current["tags"].append(line)
-            position = newline + 1
+            elif line.strip():
+                other_count += 1
+                if len(other) < KEPT_OUTPUT:
+                    other.append(line)
             continue
-        # a result set: header, rows, footer, each record ended by \0
-        records = []
-        while position < len(text):
-            end = text.find(RECORD_SEPARATOR, position)
-            end = len(text) if end < 0 else end
-            record = text[position:end]
-            position = end + 1
-            footer = FOOTER.match(record)
-            if footer and records:
-                header = records[0].split(FIELD_SEPARATOR) if records[0] else []
-                rows = [[None if value == NULL_MARK else value for value in row.split(FIELD_SEPARATOR)]
-                        for row in records[1:]]
-                if current is not None:
-                    current["results"].append([header, rows, int(footer.group(1))])
+        # a result set: header, rows, each ended by the record mark, then the footer "(N rows)"
+        text = data[position:header_end].decode("utf-8", errors="replace")
+        header = text.split("\0") if text else []
+        position, rows, count = header_end + len(record), [], 0
+        while position < size:
+            footer = FOOTER.match(data, position)
+            if footer and int(footer.group(1)) == count:
+                position = footer.end()
                 break
-            records.append(record)
-    return runs
+            end = data.find(record, position)
+            if end < 0:  # psql stopped in the middle of a result
+                position = size
+                break
+            if keep is None or count < keep:
+                values = data[position:end].decode("utf-8", errors="replace").split("\0")
+                rows.append([None if value == null else value for value in values])
+            count, position = count + 1, end + len(record)
+        if current is not None:
+            current["results"].append([header, rows, count])
+    return runs, ended, other, other_count
 
 
-def map_messages(stderr, origin, path):
-    """psql's stderr with the lines of the investigation file instead of the temporary file"""
-    messages = []
-    for line in stderr.replace("\r\n", "\n").splitlines():
+def read_messages(stream, origin, path, preamble_lines):
+    """psql's stderr (a binary file) with the lines of the investigation file instead of the temporary file and
+    without the SQLSTATE / LOCATION of verbose errors: kept messages (at most KEPT_MESSAGES), their count, and the
+    error. ON_ERROR_STOP stops at the first error, so it is the last message psql reports with a line; when that is
+    psql's own "connection to server was lost", the FATAL before it (SQLSTATE class 08, 53, 57, 58, XX) is the
+    cause."""
+    messages, count = [], 0
+    last = coded = None
+    for raw in stream:
+        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line.strip() or line.startswith("LOCATION:  "):
+            continue
+        source = None
         match = PSQL_LOCATION.match(line)
         if match:
             index = int(match.group(1)) - 1
             source = origin[index] if 0 <= index < len(origin) else None
-            line = ("%s:%d: " % (path, source) if source else "") + line[match.end():]
-        if line.strip():
+            line = line[match.end():]
+        code = SQLSTATE.match(line)
+        if code:
+            line = line[:code.end(1) + 3] + line[code.end():]
+        line = ("%s:%d: " % (path, source) if source else "") + line
+        count += 1
+        if len(messages) < KEPT_MESSAGES:
             messages.append(line)
-    return messages
+        if match:
+            last = {"message": line, "sqlstate": code.group(2) if code else None, "line": source}
+            if code:
+                coded = last
+    error = last or {"message": messages[0] if messages else None, "sqlstate": None, "line": None}
+    if last and not last["sqlstate"] and coded and coded["sqlstate"][:2] in ("08", "53", "57", "58", "XX"):
+        error = coded
+    error["preamble"] = error["line"] in preamble_lines
+    return messages, count, error
 
 
 def mask_value(value):
@@ -1582,16 +1770,28 @@ class Console:
         return self.colors[kind] + text + "\033[0m" if kind in self.colors else text
 
 
+def new_result(investigation, step):
+    return {"number": step.number, "name": step.name, "line": step.line,
+            "options": {"explain": step.explain, "repeat": step.repeat, "metric": step.metric, "writes": step.writes,
+                        "required": step.required, "timeout": step.timeout or investigation.timeout,
+                        "rows": investigation.rows if step.rows is None else step.rows},
+            "status": "ok", "error": None, "messages": [], "files": [], "metrics": {}, "tags": []}
+
+
+def not_run(investigation, step, status, reason):
+    result = new_result(investigation, step)
+    result["status"], result["error"] = status, reason
+    return result
+
+
 def run_step(investigation, step, params, variables, server_version_num, allow_writes):
-    result = {"number": step.number, "name": step.name, "line": step.line,
-              "options": {"explain": step.explain, "repeat": step.repeat, "metric": step.metric, "writes": step.writes,
-                          "timeout": step.timeout or investigation.timeout,
-                          "rows": investigation.rows if step.rows is None else step.rows},
-              "status": "ok", "error": None, "messages": [], "files": [], "metrics": {}}
+    result = new_result(investigation, step)
     if step.writes and not allow_writes:
         result["status"], result["error"] = "skipped", "writes: runs only with --allow-writes"
         return result, [], []
-    script, origin = build_script(investigation, step, params, server_version_num)
+    marks = {"token": secrets.token_hex(8)}
+    marks["record"], marks["null"] = "\x1e%s\x1e" % marks["token"], "\x02%s" % marks["token"]
+    script, origin = build_script(investigation, step, params, server_version_num, marks)
     handle, script_path = tempfile.mkstemp(prefix="debee-investigate-", suffix=".sql")
     try:
         with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
@@ -1599,8 +1799,21 @@ def run_step(investigation, step, params, variables, server_version_num, allow_w
         command = [psql_command(), "-X", "-v", "ON_ERROR_STOP=1"]
         for name, value in variables:
             command += ["-v", "%s=%s" % (name, value)]
-        completed = subprocess.run(command + ["-f", script_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=psql_env())
+        # output to files: a big result never sits in memory; no stdin: \prompt or COPY FROM STDIN can't wait
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            completed = subprocess.run(command + ["-f", script_path], stdin=subprocess.DEVNULL, stdout=stdout,
+                                       stderr=stderr, env=psql_env())
+            stderr.seek(0)
+            preamble_lines = {line for line, _ in investigation.preamble}
+            messages, message_count, error = read_messages(stderr, origin, investigation.path.as_posix(),
+                                                           preamble_lines)
+            keep = None if step.explain else result["options"]["rows"]
+            stdout.seek(0, os.SEEK_END)
+            if stdout.tell():
+                with mmap.mmap(stdout.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    runs, ended, other, other_count = parse_output(data, marks, keep)
+            else:
+                runs, ended, other, other_count = [], False, [], 0
     except OSError as error:
         result["status"], result["error"] = "error", str(error)
         return result, [], []
@@ -1609,14 +1822,22 @@ def run_step(investigation, step, params, variables, server_version_num, allow_w
             os.remove(script_path)
         except OSError:
             pass
-    stdout = completed.stdout.decode("utf-8", errors="replace")
-    messages = map_messages(completed.stderr.decode("utf-8", errors="replace"), origin, investigation.path.as_posix())
-    runs = parse_output(stdout)
+    result["exit_code"] = completed.returncode
     result["messages"] = messages
+    if message_count > len(messages):
+        result["messages_dropped"] = message_count - len(messages)
+    if other:
+        result["output"], result["output_lines"] = other, other_count
     if completed.returncode != 0:
         result["status"] = "error"
-        errors = [message for message in messages if "ERROR:" in message or "FATAL:" in message]
-        result["error"] = (errors or messages or ["psql exit %d" % completed.returncode])[0]
+        result["error"] = error["message"] or "psql exit %d" % completed.returncode
+        result["sqlstate"], result["error_line"] = error["sqlstate"], error["line"]
+        result["error_in_preamble"] = error["preamble"]
+        if step.repeat > 1 and runs:
+            result["failed_run"] = len(runs)
+    elif not ended:
+        result["status"] = "error"
+        result["error"] = "the step stopped before its end (\\q, or its output went elsewhere with \\o)"
     times = [sum(run["times"]) for run in runs if run["times"]]
     if completed.returncode != 0 and runs and len(times) == len(runs):
         times = times[:-1]  # the failed run's time is no measurement
@@ -1733,8 +1954,15 @@ def step_summary(result):
         parts.append("%d row%s" % (result["rows"], "" if result["rows"] == 1 else "s"))
     if result.get("tags"):
         parts.append(", ".join(result["tags"]))
+    if result.get("output_lines"):
+        parts.append("%d line%s of other output" % (result["output_lines"], "" if result["output_lines"] == 1 else "s"))
     if result["status"] == "error":
-        return result["error"] or "error"
+        notes = []
+        if result.get("sqlstate"):
+            notes.append("SQLSTATE " + result["sqlstate"])
+        if result.get("failed_run"):
+            notes.append("run %d of %d" % (result["failed_run"], result["options"]["repeat"]))
+        return (result["error"] or "error") + (" [%s]" % ", ".join(notes) if notes else "")
     return ", ".join(parts)
 
 
@@ -1748,7 +1976,10 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
         w("\n")
     counts = {status: sum(1 for result in results if result["status"] == status) for status in ("ok", "error", "skipped")}
     rows = [("Run", "%s → %s (%s)" % (run["started"], run["finished"][11:], format_ms(run["duration_ms"]))),
-            ("Steps", "%d ok, %d failed, %d skipped" % (counts["ok"], counts["error"], counts["skipped"])),
+            ("Steps", "%d ok, %d failed, %d skipped" % (counts["ok"], counts["error"], counts["skipped"]))]
+    if run["stopped"]:
+        rows.append(("Stopped", run["stopped"]))
+    rows += [
             ("Environment", run["environment"] or "default"),
             ("File", "%s (sha256 %s…)" % (run["file"], run["file_sha256"][:12])),
             ("Parameters", ", ".join("%s = %s" % item for item in run["params"].items()) or "-"),
@@ -1781,7 +2012,7 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
                                                  markdown_cell(step_summary(result))))
     for result in results:
         w("\n## %d. %s\n\n" % (result["number"], result["name"]))
-        options = [name for name in ("metric", "writes") if result["options"][name]]
+        options = [name for name in ("metric", "writes", "required") if result["options"][name]]
         if result["options"]["explain"]:
             options.insert(0, "explain" if result["options"]["explain"] == "analyze" else "explain=plan")
         if result["options"]["repeat"] > 1:
@@ -1794,10 +2025,23 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
         if result.get("plan_runs_ms") and len(result["plan_runs_ms"]) > 1:
             w("Execution per run: %s\n\n" % ", ".join(format_ms(value) for value in result["plan_runs_ms"]))
         if result["error"] and result["status"] == "error":
-            w("**Error:** `%s`\n\n" % result["error"].replace("`", "'"))
+            details = [label % result[key] for key, label in (("sqlstate", "SQLSTATE %s"), ("exit_code", "psql exit %s"))
+                       if result.get(key) is not None]
+            if result.get("failed_run"):
+                details.append("run %d of %d" % (result["failed_run"], result["options"]["repeat"]))
+            w("**Error:** `%s`%s\n\n" % (result["error"].replace("`", "'"),
+                                         " (%s)" % ", ".join(details) if details else ""))
         other = [message for message in result["messages"] if message != result["error"]]
         if other:
-            w("Messages:\n\n```\n%s\n```\n\n" % "\n".join(other))
+            dropped = result.get("messages_dropped")
+            w("Messages%s:\n\n```\n%s\n```\n\n" % (" (the first %d of %d)" % (len(result["messages"]),
+                                                                           len(result["messages"]) + dropped)
+                                                   if dropped else "", "\n".join(other)))
+        if result.get("output"):
+            more = result["output_lines"] - len(result["output"])
+            w("Other output (text outside a result: \\echo, COPY ... TO STDOUT, a result after \\pset%s):\n\n```\n%s\n```\n\n"
+              % (", the first %d of %d lines" % (len(result["output"]), result["output_lines"]) if more else "",
+                 "\n".join(result["output"])))
         plan = plans_by_step.get(result["number"])
         if plan:
             w("```\n%s\n```\n\n" % "\n".join(plan))
@@ -1844,6 +2088,10 @@ def write_files(folder, result, stored, plan):
         name = prefix + ".plan.txt"
         (folder / name).write_text("\n".join(plan) + "\n", encoding="utf-8", newline="\n")
         result["files"].append(name)
+    if result.get("output"):
+        name = prefix + ".out.txt"
+        (folder / name).write_text("\n".join(result["output"]) + "\n", encoding="utf-8", newline="\n")
+        result["files"].append(name)
 
 
 def zip_folder(folder):
@@ -1881,31 +2129,58 @@ def investigate(path, investigation, arguments, overrides, variables, console):
     server_version_num = database.get("server_version_num") or 0
     results, sql_by_step, stored_by_step, plans_by_step = [], {}, {}, {}
     width = max(len(step.name) for step in investigation.steps) + 3
+    stopped = "no connection" if database.get("error") else None
+    interrupted = False
+
+    def show(result):
+        status = {"ok": "ok     ", "error": "ERROR  ", "skipped": "skipped"}[result["status"]]
+        detail = result["error"] if result["status"] == "skipped" else step_summary(result)
+        print("  %d/%d %s %s %s" % (result["number"], len(investigation.steps),
+                                    (result["name"] + " ").ljust(width, "."),
+                                    console.paint(result["status"], status), detail))
+
     for step in investigation.steps:
         sql_by_step[step.number] = "\n".join(text for _, text in step.lines).strip("\n")
-        if database.get("error"):
-            result = {"number": step.number, "name": step.name, "line": step.line, "status": "error",
-                      "error": "no connection", "messages": [], "files": [], "metrics": {}, "tags": [],
-                      "options": {"explain": step.explain, "repeat": step.repeat, "metric": step.metric,
-                                  "writes": step.writes, "timeout": step.timeout or investigation.timeout,
-                                  "rows": investigation.rows if step.rows is None else step.rows}}
+    for step in investigation.steps:
+        if stopped or interrupted:
+            result = not_run(investigation, step, "skipped", "interrupted" if interrupted else stopped)
             results.append(result)
+            if not database.get("error"):
+                show(result)
             continue
-        result, stored, plan = run_step(investigation, step, params, variables, server_version_num,
-                                        arguments.allow_writes)
+        try:
+            result, stored, plan = run_step(investigation, step, params, variables, server_version_num,
+                                            arguments.allow_writes)
+        except KeyboardInterrupt:
+            interrupted = True
+            result = not_run(investigation, step, "error", "interrupted (Ctrl+C)")
+            results.append(result)
+            show(result)
+            continue
         write_files(folder, result, stored, plan)
         stored_by_step[step.number], plans_by_step[step.number] = stored, plan
         results.append(result)
-        status = {"ok": "ok     ", "error": "ERROR  ", "skipped": "skipped"}[result["status"]]
-        detail = result["error"] if result["status"] == "skipped" else step_summary(result)
-        print("  %d/%d %s %s %s" % (step.number, len(investigation.steps), (step.name + " ").ljust(width, "."),
-                                    console.paint(result["status"], status), detail))
+        show(result)
+        if result["status"] == "error":
+            if result.get("exit_code") == 2 and psql_json("select 1")[1]:
+                stopped = "connection lost after step %s" % step.name
+            elif result.get("error_in_preamble"):
+                stopped = "the SQL before the first step failed (line %d) in step %s" % (result["error_line"],
+                                                                                          step.name)
+            elif step.required:
+                stopped = "required step %s failed" % step.name
+            elif investigation.on_error == "stop":
+                stopped = "step %s failed (on-error stop)" % step.name
+        elif result["status"] == "skipped" and step.required:
+            stopped = "required step %s was skipped" % step.name
     finished = datetime.datetime.now()
+    failed_steps = any(result["status"] == "error" for result in results)
     run = {"id": folder.name, "started": started.isoformat(sep=" ", timespec="seconds"),
            "finished": finished.isoformat(sep=" ", timespec="seconds"),
            "connection": "%s:%s" % (os.environ.get("PGHOST") or "localhost", os.environ.get("PGPORT") or "5432"),
            "duration_ms": round((finished - started).total_seconds() * 1000, 1),
-           "status": "failed" if any(result["status"] == "error" for result in results) else "ok",
+           "status": "interrupted" if interrupted else "failed" if failed_steps or database.get("error") else "ok",
+           "stopped": "interrupted (Ctrl+C)" if interrupted else stopped,
            "environment": environment, "file": path.as_posix(),
            "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "params": params,
            "allow_writes": arguments.allow_writes, "debee_version": arguments.debee_version,
@@ -1924,10 +2199,12 @@ def investigate(path, investigation, arguments, overrides, variables, console):
     archive = zip_folder(folder)
     failed = sum(1 for result in results if result["status"] == "error")
     skipped = sum(1 for result in results if result["status"] == "skipped")
+    if run["stopped"]:
+        print(console.paint("error", "Stopped: %s" % run["stopped"]))
     print("Summary: %d ok, %d failed, %d skipped" % (len(results) - failed - skipped, failed, skipped))
     print("Report: %s" % (folder / "report.md").as_posix())
     print("Zip:    %s" % archive.as_posix())
-    return failed == 0
+    return run["status"]
 
 
 def main(argv=None):
@@ -1971,7 +2248,10 @@ def main(argv=None):
             print("Warning: --param %s: no file declares it (-- debee:param %s = ...), ignored" % (name, name))
     ok = True
     for path, investigation in investigations:
-        ok = investigate(path, investigation, arguments, overrides, variables, console) and ok
+        status = investigate(path, investigation, arguments, overrides, variables, console)
+        if status == "interrupted":
+            return 130
+        ok = status == "ok" and ok
     return 0 if ok else 1
 
 
@@ -3571,6 +3851,7 @@ INVESTIGATION FILES
   -- debee:lock-timeout 5s                         lock_timeout per step (default 5s)
   -- debee:rows 200                                rows kept per result (default 200)
   -- debee:mask email, full_name                   columns stored as #hash (same value, same hash)
+  -- debee:on-error stop                           the first failing step ends the run (default continue)
   SQL before the first step runs at the start of every step (set search_path = app;).
   -- debee:step NAME [options]                     starts a step; its SQL follows. Options:
        explain        EXPLAIN (ANALYZE, BUFFERS, SETTINGS) of the statement: plan, times, buffers
@@ -3578,7 +3859,13 @@ INVESTIGATION FILES
        repeat=N       run N times: median, min, max
        metric         numeric columns of the first row become metrics (run.json)
        writes         runs committed outside a transaction (VACUUM, deletes); only with --allow-writes
+       required       if it fails (or is skipped), the steps after it are skipped
        timeout=  rows=  mask=                     per-step overrides
+  A failing step is recorded (error, SQLSTATE, line) and the next one runs; the run stops when the
+  connection is lost, the SQL before the first step fails, a required step fails, or on-error stop.
+  Rejected before anything runs: unknown options, an unterminated quote / comment, and in steps
+  without writes commit / rollback / end, set (default_)transaction_read_only, set transaction read
+  write, \c, \gexec, \i. Ctrl+C keeps the results so far (exit 130).
 
 MIGRATION FILE NAMING
 

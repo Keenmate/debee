@@ -22,6 +22,7 @@ FILE FORMAT
 -- debee:lock-timeout 5s                        lock_timeout per step (default 5s)
 -- debee:rows 200                               rows stored per result (default 200; total always counted)
 -- debee:mask email, full_name                  columns stored as #hash (same value -> same hash)
+-- debee:on-error stop                          first failing step ends the run (default continue)
 set search_path = app;                          SQL before the first step runs at the start of every step
 
 -- debee:step NAME [options]                    the SQL up to the next step belongs to it
@@ -30,14 +31,28 @@ set search_path = app;                          SQL before the first step runs a
    repeat=N       run N times in one session: median / min / max
    metric         numeric columns of the first row -> run.json metrics (<step>.<column>)
    writes         committed, outside a transaction (VACUUM ANALYZE, delete temp data); only with --allow-writes
+   required       if it fails or is skipped, the steps after it are skipped
    timeout=30s rows=N mask=a,b                  per-step overrides
-Unknown directives / options, duplicate names, a step without SQL: the file is rejected, nothing runs.
+Rejected before anything runs (exit 1): unknown directives / options, duplicate names, a step without SQL,
+an unterminated quote / comment / dollar quote, and in steps without writes (and the preamble): commit,
+rollback (not "to savepoint"), end, abort, prepare transaction, set [session|local]
+default_transaction_read_only / transaction_read_only, set session characteristics, set transaction ...
+read write, \c, \connect, \gexec, \i, \ir. Not a sandbox (dblink is not seen): for production use a role
+with pg_read_all_data + pg_monitor.
 
 EXECUTION
 ---------
 Each step: own psql session, -v ON_ERROR_STOP=1, statement_timeout + lock_timeout,
 default_transaction_read_only = on, BEGIN READ ONLY ... ROLLBACK (not for writes steps).
-A failing step is recorded (error with the investigation file's line) and the next step runs.
+A failing step is recorded (error with the investigation file's line, sqlstate, psql exit_code, failed_run
+of repeat=N) and the next step runs. The run STOPS (rest skipped, run.stopped = reason) when the connection
+is lost, the preamble fails, a required step fails / is skipped, a step fails under on-error stop, or Ctrl+C
+(run.status interrupted, exit 130). Results so far are always stored.
+Step outcomes: statement / lock timeout -> error 57014 / 55P03; \q or \o -> error "stopped before its end";
+\echo, copy to stdout, \pset format changes -> ok + "other output" (NN_step.out.txt); \prompt / copy from
+stdin -> error (no stdin); notices: first 200 kept (messages_dropped); big results: FETCH_COUNT batches, `rows`
+kept, the rest counted. psql runs in UTF-8 (PGCLIENTENCODING=UTF8) whatever the database encoding;
+PGCONNECT_TIMEOUT 10 unless set.
 application_name = 'debee investigate'. psql variables DBDESTDB, DBENVIRONMENT, DBPSQLVARS are passed.
 No production prompt unless --allow-writes. Exit 1 when a step failed. Runs with Python in all three scripts.
 
@@ -46,14 +61,16 @@ RESULTS
 DBINVESTIGATIONRUNSDIRECTORY (default investigations/runs)/<file stem>/<YYYY-MM-DD_HHMMSS>_<env>/
   report.md       run, database (version, size, last __version), step table, per step SQL / status /
                   times / error / notices / plan / result table, server settings, extensions
-  run.json        format 1: investigation, run (started, finished, environment, connection, params,
-                  allow_writes, debee_version, git_commit, file_sha256, client_host), database
-                  (server_version(_num), database_size_bytes, settings, extensions, last_version),
-                  steps[] (status ok|error|skipped, error, messages, duration_ms, runs_ms, min_ms, max_ms,
+  run.json        format 1: investigation, run (started, finished, status ok|failed|interrupted, stopped,
+                  environment, connection, params, allow_writes, debee_version, git_commit, file_sha256,
+                  client_host), database (server_version(_num), database_size_bytes, settings, extensions,
+                  last_version), steps[] (status ok|error|skipped, error, sqlstate, exit_code, error_line,
+                  failed_run, messages, messages_dropped, output, duration_ms, runs_ms, min_ms, max_ms,
                   rows, result_sets, plan{planning_ms, execution_ms, shared_hit, shared_read, ...}, tags,
                   metrics, files), metrics{"step.key": number}
   NN_step.csv     one per result set (NN_step_1.csv ... when several); NULL = empty
   NN_step.plan.txt
+  NN_step.out.txt text outside a result (\echo, copy ... to stdout)
 and <run>.zip next to the folder. Keep investigations/runs/ in .gitignore (checkProject warns).
 
 WRITING GOOD INVESTIGATIONS

@@ -58,6 +58,7 @@ select * from search_documents(:user_id, :'term');
 | `-- debee:lock-timeout 5s` | `lock_timeout` of every step: a step waits at most this long for a lock instead of queueing behind the application | `5s` |
 | `-- debee:rows 200` | Rows stored per result (the total count is always recorded) | `200` |
 | `-- debee:mask a, b` | Columns stored as `#` + a hash; the same value gives the same hash, so you can still see which rows match | |
+| `-- debee:on-error stop` | The first failing step ends the run; the rest is skipped ([When something fails](#when-something-fails)) | `continue` |
 
 SQL before the first step (`set search_path = app;`, `set work_mem = '64MB';`) runs at the start of
 every step. A trailing `-- comment` on a `debee:` line is ignored.
@@ -74,6 +75,7 @@ letters, digits, `_ . -` and unique in the file.
 | `repeat=N` | Runs the step N times in one session: every time, the median, min and max. The first run is often the cold one. |
 | `metric` | The numeric columns of the first row become metrics (`documents.active` in `run.json`), for comparing runs. |
 | `writes` | The step changes something (`vacuum analyze`, deleting temporary data, `analyze`) — see below. |
+| `required` | The steps after it only make sense if it ran: when it fails, or is skipped (a `writes` step without `--allow-writes`), the rest is skipped. |
 | `timeout=30s`, `rows=N`, `mask=a,b` | This step's own timeout, row limit, masked columns (added to the file's). |
 
 ## Safety
@@ -86,8 +88,68 @@ letters, digits, `_ . -` and unique in the file.
 - **`writes` steps run only with `--allow-writes` (`-AllowWrites`)**, committed and outside a
   transaction (so `VACUUM` works). Without it they are skipped and the report says so. Use them to see
   the effect of `vacuum analyze` or of removing temporary data: a step before, the writes step, a step after.
+- A step without `writes` (and the SQL before the first step) must not leave its read-only transaction.
+  The file is rejected before anything runs when such a step contains `commit`, `rollback` (other than
+  `rollback to savepoint`), `end`, `abort`, `prepare transaction`, `set [session|local]
+  default_transaction_read_only` / `transaction_read_only`, `set session characteristics`, `set transaction
+  … read write`, or the psql commands `\c` / `\connect` (a new session), `\gexec` (runs statements debee can't
+  see) and `\i` / `\ir` (a file debee doesn't check):
+
+  ```
+  Error: investigations/fix.sql:12: step fix-data: commit ends the read-only transaction; only a step marked writes may do that
+  ```
+
+  Strings and comments don't count (`select 'commit'` is fine). This catches mistakes and the obvious ways
+  around the guard; it is not a sandbox — `dblink` to a writable server, for example, is not seen. **The
+  hard guarantee is a database role that can only read**, e.g. for the production investigations:
+
+  ```sql
+  create role investigator login password '…';
+  grant pg_read_all_data to investigator;   -- PostgreSQL 14+; older: grant select on the tables
+  grant pg_monitor to investigator;         -- pg_stat_* of every session, pg_stat_statements
+  ```
+
+  and `PGUSER=investigator` in that environment's env file.
 - A production environment (`DBPRODENVIRONMENT=true`) is not asked about for a read-only investigation.
   With `--allow-writes` it asks for the usual confirmation (`-y` skips it).
+
+## When something fails
+
+A failing step doesn't end the investigation: its error is recorded — the message with the line of the
+investigation file, the **SQLSTATE** (`22012` division by zero, `57014` statement timeout, `55P03` lock
+timeout, `25006` a write in the read-only transaction, your own `raise … using errcode`), psql's exit code,
+and for `repeat=N` the run that failed — and the next step runs. A step whose SQL has several statements
+stops at the first error; the results of the statements before it are kept.
+
+The run **stops** (the remaining steps are recorded as skipped, with the reason) when:
+
+| Situation | Reason in the report |
+|---|---|
+| The connection is lost (a step ends with psql's exit code 2 and a new connection fails) | `connection lost after step x` |
+| The SQL before the first step fails — it would fail in every step | `the SQL before the first step failed (line N) in step x` |
+| A step marked `required` fails or is skipped | `required step x failed` / `was skipped` |
+| Any step fails and the file says `-- debee:on-error stop` | `step x failed (on-error stop)` |
+| You press **Ctrl+C** | `interrupted (Ctrl+C)`; the step being run is an error |
+
+In every case the results so far are stored: `report.md`, `run.json` (`run.status` `ok` / `failed` /
+`interrupted`, `run.stopped` with the reason) and the zip.
+
+Other things a step can do, and what you get:
+
+| The step | Result |
+|---|---|
+| hits `statement_timeout` / `lock_timeout` | error `57014` / `55P03`; the next step runs |
+| kills its own session, or an admin does (`pg_terminate_backend`) | error with the FATAL (`57P01`); the next step gets a new session |
+| `\q` before its end | error: *the step stopped before its end* (also for `\o`, which sends the output elsewhere) |
+| prints something that isn't a result: `\echo`, `copy … to stdout`, a table after `\pset format aligned` | ok; the text is in the report under *Other output* and in `NN_name.out.txt` |
+| `\prompt`, `copy … from stdin` | error: a step gets no input, so it can't wait for any |
+| raises thousands of notices | the first 200 are stored, the report says how many there were |
+| returns millions of rows | psql fetches them in batches (`FETCH_COUNT`), debee keeps `rows` of them and counts the rest; neither holds the whole result in memory |
+| data containing anything (tabs, newlines, control characters, `(1 row)`) | stored as it is; columns and masking stay right |
+
+psql runs every step in UTF-8 (`PGCLIENTENCODING=UTF8`), whatever the database's encoding (WIN1250,
+LATIN2) or the client's setting, so parameters and results keep their accents. A server that doesn't
+answer is given up after `PGCONNECT_TIMEOUT` seconds (10 unless the env file sets it).
 
 ## The results
 
@@ -117,10 +179,13 @@ table of the steps, then per step its SQL, status, times, error, notices, plan a
 the end the server settings that matter for performance (`shared_buffers`, `work_mem`,
 `random_page_cost`, `effective_cache_size`, `jit`, …) and the extensions.
 
-**`run.json`**: the same as data — `run`, `database`, `steps` (status, error, messages, `duration_ms`,
-`runs_ms`, `min_ms` / `max_ms`, `rows`, `plan` with `planning_ms`, `execution_ms`, `shared_hit`,
-`shared_read` …, `tags` such as `DELETE 3`) and `metrics`, one flat object of every number of the run
-(`search-plan.execution_ms`, `documents.active`, …) for comparing runs over time.
+**`run.json`**: the same as data — `run` (with `status` and `stopped`), `database`, `steps` (status,
+error, `sqlstate`, `exit_code`, `error_line`, `failed_run`, messages and `messages_dropped`, `output`,
+`duration_ms`, `runs_ms`, `min_ms` / `max_ms`, `rows`, `plan` with `planning_ms`, `execution_ms`,
+`shared_hit`, `shared_read` …, `tags` such as `DELETE 3`) and `metrics`, one flat object of every number
+of the run (`search-plan.execution_ms`, `documents.active`, …) for comparing runs over time.
+
+**`NN_name.out.txt`**: text a step printed outside a result (`\echo`, `copy … to stdout`).
 
 Times are measured by psql (`\timing`), so they include the network round trip but not the connection.
 
@@ -139,8 +204,10 @@ Report: investigations/runs/slow-search/2026-12-06_143012_prod/report.md
 Zip:    investigations/runs/slow-search/2026-12-06_143012_prod.zip
 ```
 
-The exit code is 1 when a step failed (the results are stored anyway) and when a file has a mistake
-(an unknown option, a step without SQL — then nothing runs).
+The exit code is 1 when a step failed or the database couldn't be reached (the results are stored
+anyway) and when a file has a mistake (an unknown option, a step without SQL, an unterminated quote, a
+step that leaves the read-only transaction — then nothing runs); 130 after Ctrl+C (the results so far
+are stored).
 
 ## Settings
 

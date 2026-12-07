@@ -5,6 +5,28 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0-rc2] - 2026-12-07
+
+### Added
+- **investigate: when a run stops.** It still continues after a failing step, but stops (the remaining steps are recorded as skipped, with the reason) when the connection is lost (psql exit 2 and a new connection fails, instead of every step waiting out its own connect timeout), when the SQL before the first step fails (it would fail in every step), when a step marked **`required`** fails or is skipped, and after any failure with **`-- debee:on-error stop`**. `run.json` has `run.stopped`; the console and the report say why.
+- **investigate: Ctrl+C keeps the results.** The step being run is recorded as interrupted, the rest as skipped, and `report.md`, `run.json` (`run.status: interrupted`) and the zip are written; exit 130.
+- investigate records the **SQLSTATE** of an error (`22012`, `57014` statement timeout, `55P03` lock timeout, a `raise … using errcode`), psql's exit code, the line of the error and, for `repeat=N`, the run that failed (`sqlstate`, `exit_code`, `error_line`, `failed_run`). The error is the statement psql stopped at; when the server ended the session, the FATAL (`57P01`), not psql's "connection to server was lost".
+- Text a step prints outside a result (`\echo`, `copy … to stdout`, a table after `\pset format aligned`) is kept as *Other output* in the report and in `NN_step.out.txt`; it was dropped without a word.
+
+### Changed
+- **investigate rejects a file whose steps leave the read-only transaction.** In a step without `writes` (and in the SQL before the first step), `commit`, `rollback` (other than `rollback to savepoint`), `end`, `abort`, `prepare transaction`, `set … default_transaction_read_only` / `transaction_read_only`, `set session characteristics`, `set transaction … read write`, `\c` / `\connect`, `\gexec` and `\i` / `\ir` are an error before anything runs ("commit ends the read-only transaction; only a step marked writes may do that"). In rc1 `commit; set default_transaction_read_only = off; insert …` wrote for good. Strings and comments don't count. The docs recommend a read-only role (`pg_read_all_data`, `pg_monitor`) as the hard guarantee.
+- **An unterminated quote, dollar quote or `/*` comment rejects the file** with its line; in rc1 the step failed with an error that showed debee's own lines and no line number.
+- A step that ends before its end (`\q`, output sent elsewhere with `\o`) is an error ("the step stopped before its end"); it was `ok` with the statements after `\q` silently not run.
+- At most 200 messages (notices) per step are stored; `messages_dropped` and the report say how many there were. 20 000 notices made `report.md` and `run.json` over 1 MB each.
+
+### Fixed
+- **investigate: a value containing the column separator (`chr(31)`) shifted the columns after it — a masked column could be stored unmasked under the next column's name.** Columns are separated by NUL now (no text value contains it), records and NULL by a random mark per step; `chr(2)` is no longer read as NULL.
+- A value that looks like psql's footer (`(1 row)`) ended its result set: the rows after it were stored as a second result under a wrong header. A footer only counts when its number matches the rows read.
+- **Databases that are not UTF-8 (WIN1250, LATIN2): results lost their accented characters (`�`) and parameters / literals arrived mangled** (`name = :'who'` was false for a Czech value). psql runs the steps with `PGCLIENTENCODING=UTF8` (the step files are UTF-8), and in English (`LC_MESSAGES=C`), so its own texts are read correctly.
+- A step with `\prompt` or `copy … from stdin` waited for keyboard input in an interactive terminal; steps get no stdin now and fail instead.
+- Big results were held in memory twice (psql, then debee): psql fetches in batches now (`FETCH_COUNT 1000`) and debee reads the output from a file, keeping only the stored rows (20 million rows: debee 19 MB, psql 5 MB).
+- `PGCONNECT_TIMEOUT` defaults to 10 seconds for investigate (unless the env file sets it), so an unreachable server is given up quickly.
+
 ## [1.8.0-rc1] - 2026-12-07
 
 ### Added
