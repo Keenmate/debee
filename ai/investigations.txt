@@ -31,8 +31,17 @@ set search_path = app;                          SQL before the first step runs a
    repeat=N       run N times in one session: median / min / max
    metric         numeric columns of the first row -> run.json metrics (<step>.<column>)
    writes         committed, outside a transaction (VACUUM ANALYZE, delete temp data); only with --allow-writes
-   required       if it fails or is skipped, the steps after it are skipped
+   required       if it fails or is skipped, the steps after it are skipped (in a loop: the rest of its row)
    timeout=30s rows=N mask=a,b                  per-step overrides
+-- debee:foreach [name] [max=N]                 loop: the SQL up to its first step = loop query (read-only, once);
+<steps>                                         each row runs the steps (row by row), columns as psql variables
+-- debee:end                                    (:tenant_id, :'code'; NULL -> ''). Or: foreach col in 1, 5, 12 /
+                                                foreach col in :param. max default 100 (more = loop error).
+                                                One level. Files 02_step.<first column value>.csv, loop rows in
+                                                foreach_<name>.csv, metrics step.key{col=value}, run.json loops[]
+                                                + label / iteration per step run; report: comparison table per
+                                                loop step. Failing loop query: its steps skipped, run continues.
+Use a loop for per-tenant plans / timings / metrics; for extraction prefer one query with a tenant column.
 Rejected before anything runs (exit 1): unknown directives / options, duplicate names, a step without SQL,
 an unterminated quote / comment / dollar quote, and in steps without writes (and the preamble): commit,
 rollback (not "to savepoint"), end, abort, prepare transaction, set [session|local]

@@ -43,7 +43,7 @@ param (
 	[switch]$Help
 )
 
-$DebeeVersion = "1.8.0-rc2"
+$DebeeVersion = "1.8.0-rc3"
 
 function Show-DebeeHelp {
 	Write-Host ""
@@ -205,6 +205,10 @@ INVESTIGATION FILES
        writes         runs committed outside a transaction (VACUUM, deletes); only with --allow-writes
        required       if it fails (or is skipped), the steps after it are skipped
        timeout=  rows=  mask=                     per-step overrides
+  -- debee:foreach [name] [max=N]                  a loop: the SQL up to its first step is the loop query; the
+                                                   steps up to -- debee:end run once per row, its columns as
+                                                   psql variables (:tenant_id). Or: foreach col in 1, 5 / in :param
+  -- debee:end                                     (one level; max 100 rows unless max=N; required skips the row)
   A failing step is recorded (error, SQLSTATE, line) and the next one runs; the run stops when the
   connection is lost, the SQL before the first step fails, a required step fails, or on-error stop.
   Rejected before anything runs: unknown options, an unterminated quote / comment, and in steps
@@ -1482,7 +1486,8 @@ import zipfile
 from pathlib import Path
 
 FORMAT_VERSION = 1
-DEFAULTS = {"timeout": "5min", "lock-timeout": "5s", "rows": 200}
+DEFAULTS = {"timeout": "5min", "lock-timeout": "5s", "rows": 200, "foreach-max": 100}
+FOREACH_LIST = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.*?)(?:\s+max=(\S+))?$")
 DIRECTIVE = re.compile(r"^\s*--\s*debee:([a-z-]+)(?:[ \t]+(.*?))?\s*$")
 TRAILING_COMMENT = re.compile(r"\s+--(\s.*)?$")
 STEP_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -1541,6 +1546,7 @@ class Step:
         self.mask = []
         self.lines = []  # (file line, text)
         self.open_statement = False  # the last statement has no ';' (set by check_sql)
+        self.loop = None
 
     def sql(self):
         """The step's SQL with a closing ';' (psql would join an unterminated statement with what follows)"""
@@ -1548,6 +1554,23 @@ class Step:
         while lines and not lines[-1].strip():
             lines.pop()
         return lines + [";"] if self.open_statement else lines
+
+
+class Loop:
+    """-- debee:foreach [name] [max=N]: the SQL up to the first step is the loop query; or
+    -- debee:foreach column in a, b, c / in :param. The steps up to -- debee:end run once per row, the row's columns
+    as psql variables."""
+    def __init__(self, name, line):
+        self.name, self.line = name, line
+        self.column = self.values = self.param = None
+        self.max = DEFAULTS["foreach-max"]
+        self.lines = []  # the loop query
+        self.open_statement = False
+        self.steps = []
+        self.closed = False
+
+    def label(self):
+        return "foreach" + (" " + self.name if self.name else "")
 
 
 class Investigation:
@@ -1561,7 +1584,8 @@ class Investigation:
         self.on_error = "continue"
         self.preamble = []  # (file line, text): SQL before the first step, run at the start of every step
         self.preamble_open = False
-        self.steps = []
+        self.steps = []  # every step, in file order
+        self.items = []  # what runs: Step or Loop (whose steps run per row)
 
 
 def split_list(value):
@@ -1712,20 +1736,32 @@ def check_sql(investigation):
     """Unterminated quotes / comments anywhere and statements that leave the read-only transaction in steps that
     are not marked writes (the preamble runs in those too) make the file unusable"""
     path = investigation.path.as_posix()
-    parts = [(None, investigation.preamble)] + [(step, step.lines) for step in investigation.steps]
+    loops = [item for item in investigation.items if isinstance(item, Loop)]
+    parts = [(None, investigation.preamble)] + [(loop, loop.lines) for loop in loops] + \
+            [(step, step.lines) for step in investigation.steps]
     for step, lines in parts:
         scan = scan_sql(lines)
-        label = "the SQL before the first step" if step is None else "step %s" % step.name
+        label = "the SQL before the first step" if step is None else \
+            "the loop query of %s" % step.label() if isinstance(step, Loop) else "step %s" % step.name
         if scan["unterminated"]:
             kind, line = scan["unterminated"]
             raise InvestigationError("%s:%d: %s: unterminated %s" % (path, line, label, kind))
         if step is None:
             investigation.preamble_open = scan["open"]
+        elif isinstance(step, Loop):
+            step.open_statement = scan["open"]
+            has_query = bool(scan["statements"] or scan["metas"])
+            if has_query and step.column:
+                raise InvestigationError("%s:%d: %s: a list (in ...) or a loop query, not both"
+                                         % (path, step.line, step.label()))
+            if not has_query and not step.column:
+                raise InvestigationError("%s:%d: %s needs a loop query (the SQL up to its first step) or "
+                                         "'column in a, b, c'" % (path, step.line, step.label()))
         else:
             step.open_statement = scan["open"]
             if not scan["statements"] and not scan["metas"]:
                 raise InvestigationError("%s:%d: step %s has no SQL" % (path, step.line, step.name))
-        if step is None or not step.writes:
+        if step is None or isinstance(step, Loop) or not step.writes:
             problem = read_only_problem(scan)
             if problem:
                 line, what, why = problem
@@ -1740,12 +1776,20 @@ def parse_investigation(path):
         raise InvestigationError("%s: %s" % (path, error.strerror or error))
     investigation = Investigation(path)
     names = set()
+    loop = None  # the open loop
+    after_end = None  # the line of the last -- debee:end until the next step / loop
     for number, line in enumerate(text.splitlines(), 1):
         where = "%s:%d" % (path.as_posix(), number)
         match = DIRECTIVE.match(line)
         if not match:
-            target = investigation.steps[-1].lines if investigation.steps else investigation.preamble
-            target.append((number, line))
+            if after_end and line.split("--", 1)[0].strip():
+                raise InvestigationError("%s: SQL after -- debee:end (line %d) belongs in a step" % (where, after_end))
+            if loop and not loop.steps:
+                loop.lines.append((number, line))
+            elif investigation.steps:
+                investigation.steps[-1].lines.append((number, line))
+            else:
+                investigation.preamble.append((number, line))
             continue
         name, value = match.group(1), TRAILING_COMMENT.sub("", match.group(2) or "").strip()
         if name == "step":
@@ -1758,9 +1802,51 @@ def parse_investigation(path):
             step = Step(len(investigation.steps) + 1, tokens[0], number)
             parse_step_options(step, tokens[1:], where)
             investigation.steps.append(step)
+            if loop:
+                step.loop = loop
+                loop.steps.append(step)
+            else:
+                investigation.items.append(step)
+            after_end = None
+        elif name == "foreach":
+            if loop:
+                raise InvestigationError("%s: a loop inside the loop of line %d (one level only)" % (where, loop.line))
+            listed = FOREACH_LIST.match(value)
+            tokens = value.split()
+            loop = Loop(listed.group(1) if listed else "", number)
+            options = [listed.group(3)] if listed and listed.group(3) else [] if listed else tokens
+            if listed:
+                loop.column = listed.group(1)
+                source = listed.group(2).strip()
+                if source.startswith(":"):
+                    loop.param = source[1:]
+                    if loop.param not in investigation.params:
+                        raise InvestigationError("%s: foreach ... in :%s: no -- debee:param %s"
+                                                 % (where, loop.param, loop.param))
+                else:
+                    loop.values = [item.strip() for item in source.split(",") if item.strip()]
+                    if not loop.values:
+                        raise InvestigationError("%s: foreach %s in: no values" % (where, loop.column))
+            elif tokens and not tokens[0].startswith("max="):
+                if not STEP_NAME.match(tokens[0]):
+                    raise InvestigationError("%s: foreach name: letters, digits, _ . -" % where)
+                loop.name, options = tokens[0], tokens[1:]
+            for option in options:
+                key, _, option_value = ("max=" + option if listed else option).partition("=")
+                if key != "max" or not option_value:
+                    raise InvestigationError("%s: unknown foreach option %r (max=N)" % (where, option))
+                loop.max = parse_count(option_value, where + " max", 1)
+            investigation.items.append(loop)
+            after_end = None
+        elif name == "end":
+            if not loop:
+                raise InvestigationError("%s: -- debee:end without -- debee:foreach" % where)
+            if not loop.steps:
+                raise InvestigationError("%s: %s (line %d) has no steps" % (where, loop.label(), loop.line))
+            loop.closed, loop, after_end = True, None, number
         elif name not in FILE_DIRECTIVES:
             raise InvestigationError("%s: unknown directive debee:%s" % (where, name))
-        elif investigation.steps:
+        elif investigation.items:
             raise InvestigationError("%s: debee:%s belongs before the first step" % (where, name))
         elif name == "investigation":
             investigation.title = value or investigation.title
@@ -1784,6 +1870,8 @@ def parse_investigation(path):
             if value not in ("continue", "stop"):
                 raise InvestigationError("%s: -- debee:on-error continue or stop, not %r" % (where, value))
             investigation.on_error = value
+    if loop:
+        raise InvestigationError("%s:%d: %s without -- debee:end" % (path.as_posix(), loop.line, loop.label()))
     if not investigation.steps:
         raise InvestigationError("%s: no -- debee:step" % path.as_posix())
     check_sql(investigation)
@@ -2029,7 +2117,7 @@ def not_run(investigation, step, status, reason):
     return result
 
 
-def run_step(investigation, step, params, variables, server_version_num, allow_writes):
+def run_step(investigation, step, params, variables, server_version_num, allow_writes, masking=True):
     result = new_result(investigation, step)
     if step.writes and not allow_writes:
         result["status"], result["error"] = "skipped", "writes: runs only with --allow-writes"
@@ -2108,7 +2196,7 @@ def run_step(investigation, step, params, variables, server_version_num, allow_w
     else:
         results = last["results"]
     limit = result["options"]["rows"]
-    masked = {name.lower() for name in investigation.mask + step.mask}
+    masked = {name.lower() for name in investigation.mask + step.mask} if masking else set()
     stored = []
     for header, rows, total in results:
         positions = [index for index, column in enumerate(header) if column.lower() in masked]
@@ -2138,7 +2226,45 @@ def step_metrics(result):
     for key, value in (result.get("plan") or {}).items():
         metrics[key] = value
     metrics.update(result["metrics"])
-    return {"%s.%s" % (result["name"], key): value for key, value in metrics.items()}
+    labels = "{%s=%s}" % (result["label_column"], result["label"]) if result.get("label") is not None else ""
+    return {"%s.%s%s" % (result["name"], key, labels): value for key, value in metrics.items()}
+
+
+def display_name(result):
+    if result.get("label") is None:
+        return result["name"]
+    return "%s [%s=%s]" % (result["name"], result["label_column"], result["label"])
+
+
+def file_label(value):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", value)[:40] or "_"
+
+
+def loop_rows(investigation, loop, params, variables, server_version_num):
+    """The rows of a loop: (columns, rows, result of the loop query or None, its stored results); raises
+    InvestigationError with the reason when there are none to use"""
+    if loop.column:
+        values = loop.values if loop.values is not None else \
+            [item.strip() for item in params.get(loop.param, "").split(",") if item.strip()]
+        if len(values) > loop.max:
+            raise InvestigationError("%d values, more than max=%d" % (len(values), loop.max))
+        return [loop.column], [[value] for value in values], None, []
+    query = Step(0, loop.label(), loop.line)
+    query.lines, query.open_statement, query.rows = loop.lines, loop.open_statement, loop.max + 1
+    result, stored, _ = run_step(investigation, query, params, variables, server_version_num, False, masking=False)
+    if result["status"] != "ok":
+        error = InvestigationError("the loop query failed: %s" % result["error"])
+        error.result = result
+        raise error
+    if not stored:
+        raise InvestigationError("the loop query returned no result")
+    columns, rows, total = stored[-1]["columns"], stored[-1]["rows"], stored[-1]["total"]
+    if total > loop.max:
+        raise InvestigationError("the loop query returned %d rows, more than max=%d" % (total, loop.max))
+    for column in columns:
+        if not PARAM_NAME.match(column):
+            raise InvestigationError("loop column %r can't be a psql variable; give it an alias" % column)
+    return columns, rows, result, stored
 
 
 def git_commit(folder):
@@ -2211,7 +2337,52 @@ def step_summary(result):
     return ", ".join(parts)
 
 
-def write_report(folder, investigation, run, database, results, sql_by_step, stored_by_step, plans_by_step):
+def anchor(text):
+    return re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
+
+
+def write_loop(w, info, results, steps):
+    """A loop: its rows, then per step one row per loop row, to compare them"""
+    w("\n## %s (line %d)\n\n" % ("foreach" + (" " + info["name"] if info["name"] else ""), info["line"]))
+    source = "the loop query" if info["source"] == "query" else "the list" if info["source"] == "list" \
+        else "parameter " + info["source"][1:]
+    if info["status"] != "ok":
+        w("**%s** — %s\n\n" % (info["status"], info["error"]))
+    else:
+        w("%d row%s from %s%s.\n\n" % (len(info["rows"]), "" if len(info["rows"]) == 1 else "s", source,
+                                     " (%s)" % format_ms(info["duration_ms"]) if info.get("duration_ms") else ""))
+    if info["sql"]:
+        w("```sql\n%s\n```\n\n" % info["sql"])
+    if info.get("messages"):
+        w("```\n%s\n```\n\n" % "\n".join(info["messages"]))
+    for step in steps:
+        rows = [result for result in results if result["name"] == step.name and result.get("iteration") is not None]
+        if not rows:
+            continue
+        metrics = []
+        for result in rows:
+            metrics += [key for key in result["metrics"] if key not in metrics]
+        header = info["columns"] + ["status", "time", "rows"] + metrics + ["result"]
+        w("**%d. %s**\n\n| %s |\n|%s\n" % (step.number, step.name,
+                                           " | ".join(markdown_cell(column) for column in header),
+                                           "---|" * len(header)))
+        for result in rows:
+            plan = result.get("plan") or {}
+            time = plan.get("execution_ms", result.get("duration_ms"))
+            cells = [markdown_cell(result["iteration"].get(column), 120) for column in info["columns"]]
+            cells.append("[%s](#%s)" % (result["status"], anchor("%d. %s" % (result["number"], display_name(result)))))
+            cells += [format_ms(time) if time is not None else "-",
+                      "-" if result.get("rows") is None else str(result["rows"])]
+            cells += [str(result["metrics"].get(key, "-")) for key in metrics]
+            note = ", ".join(result.get("tags") or [])
+            if "shared_hit" in plan or "shared_read" in plan:
+                note = "buffers hit %d read %d" % (plan.get("shared_hit", 0), plan.get("shared_read", 0))
+            cells.append(markdown_cell(result["error"] if result["status"] != "ok" else note, 200))
+            w("| %s |\n" % " | ".join(cells))
+        w("\n")
+
+
+def write_report(folder, investigation, run, database, results, loops, sql_by_step, stored_by_step, plans_by_step):
     out = io.StringIO()
     w = out.write
     w("# %s\n\n" % investigation.title)
@@ -2222,6 +2393,10 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
     counts = {status: sum(1 for result in results if result["status"] == status) for status in ("ok", "error", "skipped")}
     rows = [("Run", "%s → %s (%s)" % (run["started"], run["finished"][11:], format_ms(run["duration_ms"]))),
             ("Steps", "%d ok, %d failed, %d skipped" % (counts["ok"], counts["error"], counts["skipped"]))]
+    failed_loops = ["%s (line %d): %s" % ("foreach" + (" " + info["name"] if info["name"] else ""), info["line"],
+                                          info["error"]) for info in loops if info["status"] == "error"]
+    if failed_loops:
+        rows.append(("Failed loops", "; ".join(failed_loops)))
     if run["stopped"]:
         rows.append(("Stopped", run["stopped"]))
     rows += [
@@ -2252,11 +2427,14 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
         w("| %s | %s |\n" % (label, markdown_cell(str(value), 500)))
     w("\n## Steps\n\n| # | Step | Status | Result |\n|---|---|---|---|\n")
     for result in results:
-        w("| %d | [%s](#%d-%s) | %s | %s |\n" % (result["number"], result["name"], result["number"],
-                                                 result["name"].lower().replace(".", ""), result["status"],
-                                                 markdown_cell(step_summary(result))))
-    for result in results:
-        w("\n## %d. %s\n\n" % (result["number"], result["name"]))
+        name = display_name(result)
+        w("| %d | [%s](#%s) | %s | %s |\n" % (result["number"], markdown_cell(name),
+                                              anchor("%d. %s" % (result["number"], name)), result["status"],
+                                              markdown_cell(step_summary(result))))
+    for info, loop in zip(loops, [item for item in investigation.items if isinstance(item, Loop)]):
+        write_loop(w, info, results, loop.steps)
+    for index, result in enumerate(results):
+        w("\n## %d. %s\n\n" % (result["number"], display_name(result)))
         options = [name for name in ("metric", "writes", "required") if result["options"][name]]
         if result["options"]["explain"]:
             options.insert(0, "explain" if result["options"]["explain"] == "analyze" else "explain=plan")
@@ -2287,10 +2465,10 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
             w("Other output (text outside a result: \\echo, COPY ... TO STDOUT, a result after \\pset%s):\n\n```\n%s\n```\n\n"
               % (", the first %d of %d lines" % (len(result["output"]), result["output_lines"]) if more else "",
                  "\n".join(result["output"])))
-        plan = plans_by_step.get(result["number"])
+        plan = plans_by_step.get(index)
         if plan:
             w("```\n%s\n```\n\n" % "\n".join(plan))
-        for item in stored_by_step.get(result["number"], []):
+        for item in stored_by_step.get(index, []):
             if not item["columns"]:
                 continue
             note = []
@@ -2320,7 +2498,9 @@ def write_report(folder, investigation, run, database, results, sql_by_step, sto
 
 
 def write_files(folder, result, stored, plan):
-    prefix = "%02d_%s" % (result["number"], result["name"])
+    prefix = result.get("file_prefix") or "%02d_%s" % (result["number"], result["name"])
+    if result.get("label") is not None:
+        prefix += "." + file_label(result["label"])
     with_columns = [item for item in stored if item["columns"]]
     for index, item in enumerate(with_columns, 1):
         name = prefix + (".csv" if len(with_columns) == 1 else "_%d.csv" % index)
@@ -2372,54 +2552,163 @@ def investigate(path, investigation, arguments, overrides, variables, console):
         last, _ = psql_json(VERSION_SQL)
         database["last_version"] = last
     server_version_num = database.get("server_version_num") or 0
-    results, sql_by_step, stored_by_step, plans_by_step = [], {}, {}, {}
-    width = max(len(step.name) for step in investigation.steps) + 3
-    stopped = "no connection" if database.get("error") else None
-    interrupted = False
+    results, sql_by_step, stored_by_step, plans_by_step, loops = [], {}, {}, {}, []
+    # the name column fits every step and, once a loop's rows are known, its labels ("name [tenant_id=5]")
+    state = {"stopped": "no connection" if database.get("error") else None, "interrupted": False, "quiet": 0,
+             "width": max(len(step.name) for step in investigation.steps) + 3}
+    masked = {name.lower() for name in investigation.mask}
+
+    def stop_reason():
+        return "interrupted" if state["interrupted"] else state["stopped"]
 
     def show(result):
+        if database.get("error"):
+            return
         status = {"ok": "ok     ", "error": "ERROR  ", "skipped": "skipped"}[result["status"]]
         detail = result["error"] if result["status"] == "skipped" else step_summary(result)
         print("  %d/%d %s %s %s" % (result["number"], len(investigation.steps),
-                                    (result["name"] + " ").ljust(width, "."),
+                                    (display_name(result) + " ").ljust(state["width"], "."),
                                     console.paint(result["status"], status), detail))
+
+    def note(text, kind=None):
+        if not database.get("error"):
+            print("      " + (console.paint(kind, text) if kind else text))
+
+    def record(result, stored=(), plan=(), quiet=False):
+        stored_by_step[len(results)], plans_by_step[len(results)] = list(stored), list(plan)
+        results.append(result)
+        if quiet:
+            state["quiet"] += 1
+        else:
+            show(result)
+        return result
+
+    def skip(step, reason, iteration=None, quiet=False):
+        result = not_run(investigation, step, "skipped", reason)
+        result.update(iteration or {})
+        return record(result, quiet=quiet)
+
+    def run_one(step, run_params, iteration=None):
+        try:
+            result, stored, plan = run_step(investigation, step, run_params, variables, server_version_num,
+                                            arguments.allow_writes)
+        except KeyboardInterrupt:
+            state["interrupted"] = True
+            result, stored, plan = not_run(investigation, step, "error", "interrupted (Ctrl+C)"), [], []
+        result.update(iteration or {})
+        write_files(folder, result, stored, plan)
+        return record(result, stored, plan)
+
+    def global_stop(result, what):
+        """After an error: the reasons that end the whole run"""
+        if result.get("exit_code") == 2 and psql_json("select 1")[1]:
+            state["stopped"] = "connection lost after %s" % what
+        elif result.get("error_in_preamble"):
+            state["stopped"] = "the SQL before the first step failed (line %d) in %s" % (result["error_line"], what)
+        elif investigation.on_error == "stop":
+            state["stopped"] = "%s failed (on-error stop)" % what
+
+    def after(step, result):
+        """Stops the run when needed; for a step in a loop returns why the rest of its row is skipped"""
+        if state["interrupted"]:
+            return None
+        if result["status"] == "error":
+            global_stop(result, "step " + display_name(result))
+        if state["stopped"] or not step.required or result["status"] == "ok":
+            return None
+        reason = "required step %s %s" % (display_name(result),
+                                          "failed" if result["status"] == "error" else "was skipped")
+        if step.loop:
+            return reason
+        state["stopped"] = reason
+        return None
 
     for step in investigation.steps:
         sql_by_step[step.number] = "\n".join(text for _, text in step.lines).strip("\n")
-    for step in investigation.steps:
-        if stopped or interrupted:
-            result = not_run(investigation, step, "skipped", "interrupted" if interrupted else stopped)
-            results.append(result)
-            if not database.get("error"):
-                show(result)
+    for item in investigation.items:
+        if isinstance(item, Step):
+            if stop_reason():
+                skip(item, stop_reason())
+            else:
+                after(item, run_one(item, params))
+            continue
+        loop = item
+        info = {"name": loop.name, "line": loop.line, "max": loop.max, "status": "ok", "error": None,
+                "source": "query" if not loop.column else "list" if loop.values is not None else ":" + loop.param,
+                "sql": "\n".join(text for _, text in loop.lines).strip("\n"), "columns": [], "rows": [], "files": []}
+        loops.append(info)
+        if stop_reason():
+            info["status"], info["error"] = "skipped", stop_reason()
+            for step in loop.steps:
+                skip(step, stop_reason())
             continue
         try:
-            result, stored, plan = run_step(investigation, step, params, variables, server_version_num,
-                                            arguments.allow_writes)
+            columns, rows, query_result, query_stored = loop_rows(investigation, loop, params, variables,
+                                                                  server_version_num)
         except KeyboardInterrupt:
-            interrupted = True
-            result = not_run(investigation, step, "error", "interrupted (Ctrl+C)")
-            results.append(result)
-            show(result)
-            continue
-        write_files(folder, result, stored, plan)
-        stored_by_step[step.number], plans_by_step[step.number] = stored, plan
-        results.append(result)
-        show(result)
-        if result["status"] == "error":
-            if result.get("exit_code") == 2 and psql_json("select 1")[1]:
-                stopped = "connection lost after step %s" % step.name
-            elif result.get("error_in_preamble"):
-                stopped = "the SQL before the first step failed (line %d) in step %s" % (result["error_line"],
-                                                                                          step.name)
-            elif step.required:
-                stopped = "required step %s failed" % step.name
+            state["interrupted"] = True
+            columns, rows, query_result, query_stored = None, None, None, None
+            info["status"], info["error"] = "error", "interrupted (Ctrl+C)"
+        except InvestigationError as error:
+            columns, rows, query_result, query_stored = None, None, getattr(error, "result", None), None
+            info["status"], info["error"] = "error", str(error)
+            if query_result:
+                info["sqlstate"] = query_result.get("sqlstate")
+                info["messages"] = query_result["messages"]
+                global_stop(query_result, loop.label())
             elif investigation.on_error == "stop":
-                stopped = "step %s failed (on-error stop)" % step.name
-        elif result["status"] == "skipped" and step.required:
-            stopped = "required step %s was skipped" % step.name
+                state["stopped"] = "%s failed (on-error stop)" % loop.label()
+        if columns is None:
+            note("%s: ERROR %s" % (loop.label(), info["error"]), "error")
+            for step in loop.steps:
+                skip(step, stop_reason() or "%s failed" % loop.label())
+            continue
+        if query_result:
+            query_result["file_prefix"] = "foreach" + ("_" + loop.name if loop.name else "")
+            write_files(folder, query_result, [dict(item, rows=[[mask_value(value) if column.lower() in masked
+                                                                 else value for column, value in zip(item["columns"], row)]
+                                                                for row in item["rows"]]) for item in query_stored], [])
+            info["files"], info["duration_ms"] = query_result["files"], query_result.get("duration_ms")
+        label_column = columns[0]
+        shown_rows = [[mask_value(value) if column.lower() in masked else value for column, value in zip(columns, row)]
+                      for row in rows]
+        labels, seen = [], {}
+        for row in shown_rows:
+            label = "NULL" if row[0] is None else row[0]
+            seen[label] = seen.get(label, 0) + 1
+            labels.append(label if seen[label] == 1 else "%s~%d" % (label, seen[label]))
+        info["columns"], info["rows"], info["labels"] = columns, shown_rows, labels
+        if labels:
+            state["width"] = max(state["width"], max(len(step.name) for step in loop.steps) +
+                                 max(len(label) for label in labels) + len(label_column) + 7)
+        note("%s: %d row%s%s" % (loop.label(), len(rows), "" if len(rows) == 1 else "s",
+                                 " (%s %s%s)" % (label_column, ", ".join(labels[:10]), ", …" if len(labels) > 10 else "")
+                                 if rows else ""))
+        if not rows:
+            for step in loop.steps:
+                skip(step, "%s: no rows" % loop.label())
+            continue
+        quiet_before = state["quiet"]
+        for index, row in enumerate(rows):
+            iteration = {"label": labels[index], "label_column": label_column,
+                         "iteration": dict(zip(columns, shown_rows[index]))}
+            row_params = dict(params)
+            row_params.update({column: "" if value is None else value for column, value in zip(columns, row)})
+            skip_row = None
+            for step in loop.steps:
+                if stop_reason():
+                    skip(step, stop_reason(), iteration, quiet=True)
+                elif skip_row:
+                    skip(step, skip_row, iteration)
+                else:
+                    skip_row = after(step, run_one(step, row_params, iteration))
+        if state["quiet"] > quiet_before:
+            note("%s: %d more step runs skipped (%s)" % (loop.label(), state["quiet"] - quiet_before, stop_reason()),
+                 "skipped")
+    stopped, interrupted = state["stopped"], state["interrupted"]
     finished = datetime.datetime.now()
-    failed_steps = any(result["status"] == "error" for result in results)
+    failed_steps = any(result["status"] == "error" for result in results) or \
+        any(info["status"] == "error" for info in loops)
     run = {"id": folder.name, "started": started.isoformat(sep=" ", timespec="seconds"),
            "finished": finished.isoformat(sep=" ", timespec="seconds"),
            "connection": "%s:%s" % (os.environ.get("PGHOST") or "localhost", os.environ.get("PGPORT") or "5432"),
@@ -2437,16 +2726,19 @@ def investigate(path, investigation, arguments, overrides, variables, console):
     document = {"format": FORMAT_VERSION,
                 "investigation": {"name": path.stem, "title": investigation.title,
                                   "description": "\n".join(investigation.description)},
-                "run": run, "database": database, "steps": results, "metrics": metrics}
+                "run": run, "database": database, "loops": loops, "steps": results, "metrics": metrics}
     (folder / "run.json").write_text(json.dumps(document, indent=2, ensure_ascii=False, default=str) + "\n",
                                      encoding="utf-8", newline="\n")
-    write_report(folder, investigation, run, database, results, sql_by_step, stored_by_step, plans_by_step)
+    write_report(folder, investigation, run, database, results, loops, sql_by_step, stored_by_step, plans_by_step)
     archive = zip_folder(folder)
     failed = sum(1 for result in results if result["status"] == "error")
     skipped = sum(1 for result in results if result["status"] == "skipped")
     if run["stopped"]:
         print(console.paint("error", "Stopped: %s" % run["stopped"]))
-    print("Summary: %d ok, %d failed, %d skipped" % (len(results) - failed - skipped, failed, skipped))
+    failed_loops = sum(1 for info in loops if info["status"] == "error")
+    print("Summary: %d ok, %d failed, %d skipped%s" % (len(results) - failed - skipped, failed, skipped,
+                                                       ", %d loop%s failed" % (failed_loops, "" if failed_loops == 1
+                                                                               else "s") if failed_loops else ""))
     print("Report: %s" % (folder / "report.md").as_posix())
     print("Zip:    %s" % archive.as_posix())
     return run["status"]

@@ -78,6 +78,65 @@ letters, digits, `_ . -` and unique in the file.
 | `required` | The steps after it only make sense if it ran: when it fails, or is skipped (a `writes` step without `--allow-writes`), the rest is skipped. |
 | `timeout=30s`, `rows=N`, `mask=a,b` | This step's own timeout, row limit, masked columns (added to the file's). |
 
+### Loops
+
+The same steps for every tenant (customer, schema, partition): a loop runs them once per row of a loop
+query, with the row's columns as psql variables.
+
+```sql
+-- debee:param term = smlouva
+
+-- debee:step tenant-overview                     -- before the loop: once
+select tenant_id, count(*) from document group by 1;
+
+-- debee:foreach tenant
+select tenant_id, code from tenant where active order by tenant_id;
+
+-- debee:step documents  metric
+select count(*) as documents from document where tenant_id = :tenant_id;
+
+-- debee:step search-plan  explain
+select * from search_documents(:tenant_id, :'term');
+-- debee:end
+
+-- debee:step after-all                           -- after the loop: once
+select 1;
+```
+
+- `-- debee:foreach [name] [max=N]` starts a loop. The SQL up to its first step is the **loop query**; it
+  runs once, read-only like a step. The name only labels the loop in the output.
+- Every row runs the steps up to `-- debee:end`, all steps for one row before the next row, each step in
+  its own session as always. The row's columns are psql variables: `:tenant_id` (a number), `:'code'`
+  (text); NULL becomes an empty string. They override a `-- debee:param` of the same name.
+- Instead of a query, a list: `-- debee:foreach tenant_id in 5, 12, 20`, or the values of a parameter,
+  `-- debee:foreach tenant_id in :tenants` with `-- debee:param tenants = 5, 12` (`--param tenants=7,9`
+  picks others).
+- `max=N` (default 100): a loop query that returns more rows is an error, so a mistake doesn't run
+  50 000 × N steps.
+- One level: no loop inside a loop. A file can have several loops one after another.
+
+What changes in the results:
+
+| | |
+|---|---|
+| Console | `documents [tenant_id=5]` — the step and the first loop column |
+| Files | `02_documents.5.csv`, `03_search-plan.12.plan.txt`; the loop query's rows in `foreach_tenant.csv` |
+| Report | a section per loop: its rows, then per step a table with one row per loop row (status, time, rows, metrics) to compare them; then the details of every run |
+| `run.json` | `loops` (rows, labels, status); each step run has `label` and `iteration` (the row) |
+| Metrics | labelled: `documents.documents{tenant_id=5}`, `search-plan.execution_ms{tenant_id=12}` |
+
+Masked columns (`-- debee:mask`) are masked in the loop's rows, labels and file names; the step's SQL gets
+the real value (it needs it), and a step result column of that name is masked again.
+
+When something fails inside a loop: a failing step affects only its row; a `required` step that fails
+skips the rest of **its row** and the next row runs. A failing loop query (or one over `max`) skips the
+loop's steps and the run goes on after `-- debee:end`. A lost connection, `on-error stop` and Ctrl+C end
+the whole run as everywhere else.
+
+For plain extraction a loop is often not needed: one query with the tenant as a column (`group by
+tenant_id`, `cross join lateral`) gives one result for all tenants. A loop is for what one query can't
+give per tenant: a plan, timings, an error that hits only one tenant, metrics per tenant.
+
 ## Safety
 
 - Every step runs in its own psql session inside a **read-only transaction** that is rolled back, with

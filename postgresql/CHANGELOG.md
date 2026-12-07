@@ -5,6 +5,11 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0-rc3] - 2026-12-07
+
+### Added
+- **investigate: loops.** `-- debee:foreach [name] [max=N]` … `-- debee:end` runs the steps between them once per row of a loop query (the SQL up to the loop's first step, read-only, run once), the row's columns as psql variables (`:tenant_id`, `:'code'`); or over a list, `-- debee:foreach tenant_id in 5, 12` / `in :param`. Row by row, every step in its own session as always. Results per row: `02_documents.5.csv` (labelled by the first loop column), the loop's rows in `foreach_<name>.csv`, metrics labelled `documents.documents{tenant_id=5}`, `run.json` `loops` and `label` / `iteration` per step run, and in the report a table per loop step comparing the rows. A `required` step that fails skips the rest of its row only; a failing loop query, or one returning more than `max` rows (default 100), skips the loop's steps and the run continues. One level; masked columns stay masked in the loop's rows, labels and file names. Scenario `investigate` (loops over a query and a parameter list).
+
 ## [1.8.0-rc2] - 2026-12-07
 
 ### Added
