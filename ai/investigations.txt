@@ -23,21 +23,34 @@ FILE FORMAT
 -- debee:rows 200                               rows stored per result (default 200; total always counted)
 -- debee:mask email, full_name                  columns stored as #hash (same value -> same hash)
 -- debee:on-error stop                          first failing step ends the run (default continue)
+-- debee:on-bad fail                            a bad check fails the run, exit 1 (default report)
 set search_path = app;                          SQL before the first step runs at the start of every step
 
--- debee:step NAME [options]                    the SQL up to the next step belongs to it
-   explain        EXPLAIN (ANALYZE, BUFFERS, SETTINGS); one statement; plan + times + buffers
-   explain=plan   EXPLAIN without ANALYZE (query not executed)
-   repeat=N       run N times in one session: median / min / max
-   metric         numeric columns of the first row -> run.json metrics (<step>.<column>)
-   writes         committed, outside a transaction (VACUUM ANALYZE, delete temp data); only with --allow-writes
-   required       if it fails or is skipped, the steps after it are skipped (in a loop: the rest of its row)
-   timeout=30s rows=N mask=a,b                  per-step overrides
+-- debee:step NAME                              the SQL up to the next step belongs to it; its settings follow,
+                                                each on its own line, any order (write them this way):
+-- debee:description Text                         shown with the step (repeatable)
+-- debee:explain                                  EXPLAIN (ANALYZE, BUFFERS, SETTINGS); ONE statement (a set goes
+                                                before the first step); plan + times + buffers
+-- debee:explain plan                             EXPLAIN without ANALYZE (query not executed)
+-- debee:repeat 3                                 run N times in one session: median / min / max
+-- debee:metric                                   numeric columns of the first row -> run.json metrics (<step>.<column>)
+-- debee:expect <metric> warn>50ms bad>200ms      CHECK: when the value is a warning / bad, else ok. Threshold = one
+                                                word: warn|bad, < <= > >= = !=, number, unit ms s min h B kB MB GB
+                                                TB (no spaces inside). metric = a first-row column (becomes a
+                                                metric), duration_ms min_ms max_ms rows, explain: execution_ms
+                                                planning_ms shared_hit shared_read. Unknown name = missing. Lists
+                                                that should be empty: expect rows warn>0. Per loop row in loops.
+-- debee:writes                                   committed, outside a transaction (VACUUM ANALYZE, delete temp data);
+                                                only with --allow-writes
+-- debee:required                                 if it fails or is skipped, the steps after it are skipped (in a
+                                                loop: the rest of its row)
+-- debee:timeout 30s / rows 50 / mask a, b        per-step overrides
+   (short form, still accepted: -- debee:step NAME explain repeat=3 metric timeout=30s; not expect/description)
 -- debee:foreach [name] [max=N]                 loop: the SQL up to its first step = loop query (read-only, once);
 <steps>                                         each row runs the steps (row by row), columns as psql variables
 -- debee:end                                    (:tenant_id, :'code'; NULL -> ''). Or: foreach col in 1, 5, 12 /
                                                 foreach col in :param. max default 100 (more = loop error).
-                                                One level. Files 02_step.<first column value>.csv (same file
+                                                One level. Files step.<first column value>.csv (same file
                                                 name for two labels -> -2, -3), loop rows in foreach_<name>.csv,
                                                 metrics step.key{col=value}, run.json loops[] + label /
                                                 label_column / loop_row per step run; report: comparison table
@@ -62,12 +75,12 @@ of repeat=N) and the next step runs. The run STOPS (rest skipped, run.stopped = 
 is lost, the preamble fails, a required step fails / is skipped, a step fails under on-error stop, or Ctrl+C
 (run.status interrupted, exit 130). Results so far are always stored.
 Step outcomes: statement / lock timeout -> error 57014 / 55P03; \q or \o -> error "stopped before its end";
-\echo, copy to stdout, \pset format changes -> ok + "other output" (NN_step.out.txt); \prompt / copy from
+\echo, copy to stdout, \pset format changes -> ok + "other output" (step.out.txt); \prompt / copy from
 stdin -> error (no stdin); notices: first 200 kept (messages_dropped); big results: FETCH_COUNT batches, `rows`
 kept, the rest counted. psql runs in UTF-8 (PGCLIENTENCODING=UTF8) whatever the database encoding;
 PGCONNECT_TIMEOUT 10 unless set.
 application_name = 'debee investigate'. psql variables DBDESTDB, DBENVIRONMENT, DBPSQLVARS are passed.
-No production prompt unless --allow-writes. Exit 1 when a step / loop failed or the run stopped (also a
+No production prompt unless --allow-writes. Exit 1 when a step / loop failed, the run stopped, or (on-bad fail) a check is bad (also a
 skipped required step). Runs with Python in all three scripts.
 
 RESULTS
@@ -83,10 +96,11 @@ DBINVESTIGATIONRUNSDIRECTORY (default investigations/runs)/<file stem>/<YYYY-MM-
                   rows, result_sets, plan{planning_ms, execution_ms, shared_hit, shared_read, ...}, tags,
                   metrics, files, error_in_preamble; in a loop label, label_column, loop_row), loops[] (name,
                   line, max, status, error, source query|list|param, param, sql, columns, values, labels,
-                  files), metrics{"step.key": number}
-  NN_step.csv     one per result set (NN_step_1.csv ... when several); NULL = empty
-  NN_step.plan.txt
-  NN_step.out.txt text outside a result (\echo, copy ... to stdout)
+                  files), checks[] per step run {metric, value, status ok|warn|bad|missing, rule, thresholds},
+                  run.checks {ok, warn, bad, missing}, metrics{"step.key": number}
+  step.csv        one per result set (step_1.csv ... when several); NULL = empty; no number prefix
+  step.plan.txt
+  step.out.txt    text outside a result (\echo, copy ... to stdout)
 and <run>.zip next to the folder. Keep investigations/runs/ in .gitignore (checkProject warns).
 
 WRITING GOOD INVESTIGATIONS

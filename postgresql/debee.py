@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.8.0-rc4"
+__version__ = "1.8.0-rc5"
 
 import os
 import sys
@@ -1265,7 +1265,17 @@ TRAILING_COMMENT = re.compile(r"\s+--(\s.*)?$")
 STEP_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 DURATION = re.compile(r"^\d+(ms|s|min|h)?$")
-FILE_DIRECTIVES = ("investigation", "description", "param", "timeout", "lock-timeout", "rows", "mask", "on-error")
+FILE_DIRECTIVES = ("investigation", "description", "param", "timeout", "lock-timeout", "rows", "mask", "on-error",
+                   "on-bad")
+# a step's settings: on the step line (repeat=3 metric) or each on a line of its own under it (-- debee:repeat 3);
+# description, timeout, rows and mask before the first step are the file's
+STEP_SETTINGS = ("description", "explain", "repeat", "metric", "writes", "required", "timeout", "rows", "mask",
+                 "expect")
+THRESHOLD = re.compile(r"^(warn|bad)(<=|>=|!=|<|>|=)(-?\d+(?:\.\d+)?)([A-Za-z%]*)$")
+UNITS = {"": 1, "%": 1, "ms": 1, "s": 1000, "min": 60000, "h": 3600000,
+         "b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}
+COMPARE = {"<": lambda a, b: a < b, "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b,
+           "=": lambda a, b: a == b, "!=": lambda a, b: a != b}
 RUN_MARK = re.compile(r"^@@debee:run (\d+)@@$")
 END_MARK = "@@debee:end@@"
 TIME_LINE = re.compile(r"^Time: ([0-9.,]+) ms")
@@ -1360,6 +1370,9 @@ class Step(Part):
         self.timeout = self.rows = None
         self.mask = []
         self.loop = None
+        self.description = []
+        self.expects = []  # {"metric", "rule", "thresholds": [{"level", "op", "value"}]}
+        self.settings = set()  # the settings given, each once (description and expect repeat)
 
     def describe(self):
         return "step %s" % self.name
@@ -1410,6 +1423,7 @@ class Investigation:
         self.timeout, self.lock_timeout, self.rows = DEFAULTS["timeout"], DEFAULTS["lock-timeout"], DEFAULTS["rows"]
         self.mask = []
         self.on_error = "continue"
+        self.on_bad = "report"  # fail: a bad check fails the run
         self.preamble = Part()  # run at the start of every step
         self.steps = []  # every step, in file order
         self.items = []  # what runs: Step or Loop (whose steps run per row)
@@ -1448,26 +1462,66 @@ def parse_count(value, where, minimum):
     return int(value)
 
 
+def parse_expect(value, where):
+    """-- debee:expect <metric> warn<99 bad<95 ...: each threshold one token, the level, an operator and a value
+    with an optional unit"""
+    tokens = value.split()
+    if len(tokens) < 2:
+        raise InvestigationError("%s: -- debee:expect <metric> <thresholds> (warn>50ms bad>200ms, bad<95, bad=0)" % where)
+    thresholds = []
+    for token in tokens[1:]:
+        match = THRESHOLD.match(token)
+        if not match or match.group(4).lower() not in UNITS:
+            raise InvestigationError("%s: expect %s: %r is not a threshold: warn or bad, < <= > >= = !=, a number "
+                                     "and a unit (ms s min h B kB MB GB TB), no spaces: warn>50ms bad<95 bad=0"
+                                     % (where, tokens[0], token))
+        thresholds.append({"level": match.group(1), "op": match.group(2),
+                           "value": as_number(match.group(3)) * UNITS[match.group(4).lower()]})
+    return {"metric": tokens[0], "rule": " ".join(tokens[1:]), "thresholds": thresholds}
+
+
+def set_step_option(step, key, value, where, shown):
+    """One setting of a step: from the step line (repeat=3, metric) or from a line of its own under it
+    (-- debee:repeat 3, -- debee:metric); shown is how it was written, for the messages"""
+    if key in step.settings and key not in ("description", "expect"):
+        raise InvestigationError("%s: step %s has %s twice" % (where, step.name, key))
+    step.settings.add(key)
+    if key == "explain":
+        if value not in ("", "plan"):
+            raise InvestigationError("%s: explain or explain=plan, not %s" % (where, shown))
+        step.explain = "plan" if value else "analyze"
+    elif key == "repeat":
+        step.repeat = parse_count(value, where + " repeat", 1)
+    elif key in ("metric", "writes", "required"):
+        if value:
+            raise InvestigationError("%s: %s takes no value, not %s" % (where, key, shown))
+        setattr(step, key, True)
+    elif key == "timeout" and value:
+        step.timeout = parse_duration(value, where + " timeout")
+    elif key == "rows" and value:
+        step.rows = parse_count(value, where + " rows", 0)
+    elif key == "mask" and value:
+        step.mask += split_names(value)
+    elif key == "description":
+        step.description.append(value)
+    elif key == "expect":
+        expect = parse_expect(value, where)
+        if any(item["metric"] == expect["metric"] for item in step.expects):
+            raise InvestigationError("%s: step %s expects %s twice" % (where, step.name, expect["metric"]))
+        step.expects.append(expect)
+    else:
+        raise InvestigationError("%s: %s needs a value" % (where, shown))
+
+
 def parse_step_options(step, tokens, where):
+    """The options on the step line itself: -- debee:step NAME repeat=3 metric (the short form)"""
     for token in tokens:
         key, _, value = token.partition("=")
-        if key == "explain":
-            if value not in ("", "plan"):
-                raise InvestigationError("%s: explain or explain=plan, not %s" % (where, token))
-            step.explain = "plan" if value else "analyze"
-        elif key == "repeat":
-            step.repeat = parse_count(value, where + " repeat", 1)
-        elif key in ("metric", "writes", "required") and not value:
-            setattr(step, key, True)
-        elif key == "timeout" and value:
-            step.timeout = parse_duration(value, where + " timeout")
-        elif key == "rows" and value:
-            step.rows = parse_count(value, where + " rows", 0)
-        elif key == "mask" and value:
-            step.mask = split_names(value)
-        else:
+        if key not in STEP_SETTINGS or key in ("description", "expect"):
             raise InvestigationError("%s: unknown step option %r (explain, explain=plan, repeat=N, metric, writes, "
-                                     "required, timeout=, rows=, mask=)" % (where, token))
+                                     "required, timeout=, rows=, mask=; expect and description go on lines of their "
+                                     "own: -- debee:expect ...)" % (where, token))
+        set_step_option(step, key, value, where, token)
 
 
 def parse_foreach(value, where, params):
@@ -1671,6 +1725,7 @@ def parse_investigation(path):
     investigation = Investigation(path, hashlib.sha256(data).hexdigest())
     names = set()
     loop = None  # the open loop
+    current = None  # the step whose setting lines (-- debee:repeat 3) follow
     end_line, after_end = None, []  # the last -- debee:end and the lines after it, up to the next step / loop
     for number, line in enumerate(text.splitlines(), 1):
         where = "%s:%d" % (path.as_posix(), number)
@@ -1707,20 +1762,27 @@ def parse_investigation(path):
                 loop.steps.append(step)
             else:
                 investigation.items.append(step)
+            current = step
         elif name == "foreach":
             if loop:
                 raise InvestigationError("%s: a loop inside the loop of line %d (one level only)" % (where, loop.line))
             loop = parse_foreach(value, where, investigation.params)
             loop.line = number
             investigation.items.append(loop)
+            current = None
         elif name == "end":
             if not loop:
                 raise InvestigationError("%s: -- debee:end without -- debee:foreach" % where)
             if not loop.steps:
                 raise InvestigationError("%s: %s (line %d) has no steps" % (where, loop.label(), loop.line))
-            loop, end_line = None, number
-        elif name not in FILE_DIRECTIVES:
+            loop, end_line, current = None, number, None
+        elif current and name in STEP_SETTINGS:
+            set_step_option(current, name, value, where, ("-- debee:%s %s" % (name, value)).strip())
+        elif name not in FILE_DIRECTIVES and name not in STEP_SETTINGS:
             raise InvestigationError("%s: unknown directive debee:%s" % (where, name))
+        elif name not in FILE_DIRECTIVES or (investigation.items and name in STEP_SETTINGS):
+            raise InvestigationError("%s: debee:%s belongs under a -- debee:step (its own lines follow the step line)"
+                                     % (where, name))
         elif investigation.items:
             raise InvestigationError("%s: debee:%s belongs before the first step" % (where, name))
         elif name == "investigation":
@@ -1745,6 +1807,10 @@ def parse_investigation(path):
             if value not in ("continue", "stop"):
                 raise InvestigationError("%s: -- debee:on-error continue or stop, not %r" % (where, value))
             investigation.on_error = value
+        elif name == "on-bad":
+            if value not in ("report", "fail"):
+                raise InvestigationError("%s: -- debee:on-bad report or fail, not %r" % (where, value))
+            investigation.on_bad = value
     check_after_end(path, end_line, after_end)
     if loop:
         raise InvestigationError("%s:%d: %s without -- debee:end" % (path.as_posix(), loop.line, loop.label()))
@@ -2077,11 +2143,39 @@ def step_result(investigation, step, output, masking):
     result["result_sets"] = [{"columns": item["columns"], "rows": item["total"], "stored": len(item["rows"]),
                               "masked": item["masked"]} for item in stored]
     result["rows"] = stored[-1]["total"] if stored else None
-    if step.metric and stored and stored[-1]["rows"]:
-        for column, value in zip(stored[-1]["columns"], stored[-1]["rows"][0]):
-            if column.lower() not in masked and as_number(value) is not None:
-                result["metrics"][column] = as_number(value)
+    first_row = dict(zip(stored[-1]["columns"], stored[-1]["rows"][0])) if stored and stored[-1]["rows"] else {}
+    expected = {expect["metric"] for expect in step.expects}
+    for column, value in first_row.items():
+        # the numeric columns of the first row: all with metric, the expected ones always (a check needs its value)
+        if (step.metric or column in expected) and column.lower() not in masked and as_number(value) is not None:
+            result["metrics"][column] = as_number(value)
+    if step.expects and result["status"] == "ok":
+        result["checks"] = grade(step.expects, step_values(result))
     return result, stored, plan
+
+
+def step_values(result):
+    """What a step's expectations can check: its times, rows, plan numbers and metrics"""
+    values = {key: result.get(key) for key in ("duration_ms", "min_ms", "max_ms", "rows")}
+    values.update(result.get("plan") or {})
+    values.update(result["metrics"])
+    return values
+
+
+def grade(expects, values):
+    """The checks of a step run: per expectation the value and ok / warn / bad (missing: the step has no such
+    value -- a typo, or a column that isn't a number)"""
+    checks = []
+    for expect in expects:
+        value = values.get(expect["metric"])
+        status = "missing" if value is None else "ok"
+        for level in ("warn", "bad"):
+            if value is not None and any(threshold["level"] == level and COMPARE[threshold["op"]](value, threshold["value"])
+                                         for threshold in expect["thresholds"]):
+                status = level
+        checks.append({"metric": expect["metric"], "value": value, "status": status, "rule": expect["rule"],
+                       "thresholds": expect["thresholds"]})
+    return checks
 
 
 def run_step(investigation, step, params, variables, server_version_num, allow_writes, masking=True):
@@ -2177,6 +2271,40 @@ def format_buffers(plan):
     return "buffers hit %d read %d" % (plan.get("shared_hit", 0), plan.get("shared_read", 0))
 
 
+def format_value(name, value):
+    """A metric's value by its name: times, sizes, numbers"""
+    if value is None:
+        return "-"
+    if name.endswith("_ms"):
+        return format_ms(value)
+    if "bytes" in name:
+        return format_bytes(value)
+    return "%d" % value if value == int(value) else "%g" % value
+
+
+CHECK_ORDER = ("bad", "warn", "missing", "ok")
+
+
+def check_counts(results):
+    counts = {status: 0 for status in CHECK_ORDER}
+    for result in results:
+        for check in result.get("checks") or []:
+            counts[check["status"]] += 1
+    return counts
+
+
+def check_notes(result):
+    """The checks of a step run that are not ok: "bad duration_ms 231.9 ms (warn>20ms bad>100ms)\""""
+    return ["%s %s %s (%s)" % (check["status"], check["metric"], format_value(check["metric"], check["value"]),
+                               check["rule"])
+            for check in result.get("checks") or [] if check["status"] != "ok"]
+
+
+def format_check_counts(counts):
+    return ", ".join("%d %s" % (counts[status], status) for status in ("ok", "warn", "bad", "missing")
+                     if counts[status] or status == "ok")
+
+
 def status_counts(results):
     return {status: sum(1 for result in results if result["status"] == status) for status in ("ok", "error", "skipped")}
 
@@ -2262,6 +2390,21 @@ def write_loop(w, info, results):
         w("\n")
 
 
+def write_checks(w, results):
+    """The expectations of the run, the ones that are not ok first"""
+    checks = [(result, check) for result in results for check in result.get("checks") or []]
+    if not checks:
+        return
+    w("\n## Checks\n\n%s\n\n| Step | Metric | Value | Expected | Result |\n|---|---|---|---|---|\n"
+      % format_check_counts(check_counts(results)))
+    for result, check in sorted(checks, key=lambda item: CHECK_ORDER.index(item[1]["status"])):
+        status = check["status"] if check["status"] == "ok" else "**%s**" % check["status"]
+        w("| [%s](#%s) | %s | %s | %s | %s |\n" % (markdown_cell(display_name(result)), result_anchor(result),
+                                                   markdown_cell(check["metric"]),
+                                                   format_value(check["metric"], check["value"]),
+                                                   markdown_cell(check["rule"]), status))
+
+
 def write_result(w, investigation, result):
     """A step run: status, SQL, error, messages, other output, plan and result tables"""
     w("\n## %d. %s\n\n" % (result["number"], display_name(result)))
@@ -2271,6 +2414,13 @@ def write_result(w, investigation, result):
     if result["options"]["repeat"] > 1:
         options.append("repeat=%d" % result["options"]["repeat"])
     w("**%s** — %s%s\n\n" % (result["status"], step_summary(result), " · " + ", ".join(options) if options else ""))
+    step = investigation.steps[result["number"] - 1]
+    if step.description:
+        w("%s\n\n" % " ".join(step.description))
+    if result.get("checks"):
+        w("Checks: %s\n\n" % "; ".join("%s %s (%s): %s" % (check["metric"], format_value(check["metric"], check["value"]),
+                                                            check["rule"], check["status"])
+                                        for check in result["checks"]))
     w("```sql\n%s\n```\n\n" % investigation.steps[result["number"] - 1].text())
     if result.get("runs_ms") and len(result["runs_ms"]) > 1:
         w("Runs: %s\n\n" % ", ".join(format_ms(value) for value in result["runs_ms"]))
@@ -2359,6 +2509,7 @@ def write_report(folder, investigation, run, database, results, loops):
     w("| | |\n|---|---|\n")
     for label, value in rows:
         w("| %s | %s |\n" % (label, markdown_cell(str(value), 500)))
+    write_checks(w, results)
     w("\n## Steps\n\n| # | Step | Status | Result |\n|---|---|---|---|\n")
     for result in results:
         w("| %d | [%s](#%s) | %s | %s |\n" % (result["number"], markdown_cell(display_name(result)),
@@ -2459,6 +2610,13 @@ class Run:
             return
         status = {"ok": "ok     ", "error": "ERROR  ", "skipped": "skipped"}[result["status"]]
         detail = result["error"] if result["status"] == "skipped" else step_summary(result)
+        checks = result.get("checks") or []
+        notes = check_notes(result)
+        if notes:
+            kind = "error" if any(check["status"] == "bad" for check in checks) else "skipped"
+            detail += " · " + self.console.paint(kind, "; ".join(notes))
+        elif checks:
+            detail += " · " + self.console.paint("ok", "checks ok")
         print("  %d/%d %s %s %s" % (result["number"], len(self.investigation.steps),
                                     (display_name(result) + " ").ljust(self.width, "."),
                                     self.console.paint(result["status"], status), detail))
@@ -2531,7 +2689,7 @@ class Run:
             self.interrupted = True
             result, stored, plan = new_result(self.investigation, step, "error", "interrupted (Ctrl+C)"), [], []
         result.update(loop_keys or {})
-        prefix = "%02d_%s" % (step.number, step.name)
+        prefix = step.name  # no number: a file keeps its name when steps move
         if result.get("label") is not None:
             prefix += "." + file_label(result["label"])
         result["files"] = write_files(self.folder, self.unique_prefix(prefix), stored, plan, result.get("output"))
@@ -2675,7 +2833,9 @@ class Run:
         finished = datetime.datetime.now()
         counts = status_counts(self.results)
         failed_loops = sum(1 for info in self.loops if info["status"] == "error")
-        failed = counts["error"] or failed_loops or self.stopped  # no connection: stopped
+        checks = check_counts(self.results)
+        bad_fails = self.investigation.on_bad == "fail" and checks["bad"]
+        failed = counts["error"] or failed_loops or self.stopped or bad_fails  # no connection: stopped
         run = {"id": self.folder.name, "started": self.started.isoformat(sep=" ", timespec="seconds"),
                "finished": finished.isoformat(sep=" ", timespec="seconds"),
                "connection": "%s:%s" % (os.environ.get("PGHOST") or "localhost", os.environ.get("PGPORT") or "5432"),
@@ -2688,6 +2848,8 @@ class Run:
                "git_commit": git_commit(self.path.parent),
                "client_host": socket.gethostname(),
                "client_user": os.environ.get("USERNAME") or os.environ.get("USER") or ""}
+        if any(checks.values()):
+            run["checks"] = checks
         metrics = {}
         for result in self.results:
             metrics.update(step_metrics(result))
@@ -2705,6 +2867,10 @@ class Run:
         print("Summary: %d ok, %d failed, %d skipped%s" % (counts["ok"], counts["error"], counts["skipped"],
                                                            ", %s failed" % plural(failed_loops, "loop")
                                                            if failed_loops else ""))
+        if any(checks.values()):
+            kind = "error" if checks["bad"] else "skipped" if checks["warn"] or checks["missing"] else "ok"
+            print(self.console.paint(kind, "Checks: %s%s" % (format_check_counts(checks),
+                                                            " (on-bad fail)" if bad_fails else "")))
         print("Report: %s" % (self.folder / "report.md").as_posix())
         print("Zip:    %s" % archive.as_posix())
         return run["status"]
@@ -4335,15 +4501,22 @@ INVESTIGATION FILES
   -- debee:rows 200                                rows kept per result (default 200)
   -- debee:mask email, full_name                   columns stored as #hash (same value, same hash)
   -- debee:on-error stop                           the first failing step ends the run (default continue)
+  -- debee:on-bad fail                             a bad check fails the run (default report)
   SQL before the first step runs at the start of every step (set search_path = app;).
-  -- debee:step NAME [options]                     starts a step; its SQL follows. Options:
-       explain        EXPLAIN (ANALYZE, BUFFERS, SETTINGS) of the statement: plan, times, buffers
-       explain=plan   EXPLAIN without ANALYZE (the query does not run)
-       repeat=N       run N times: median, min, max
-       metric         numeric columns of the first row become metrics (run.json)
-       writes         runs committed outside a transaction (VACUUM, deletes); only with --allow-writes
-       required       if it fails (or is skipped), the steps after it are skipped
-       timeout=  rows=  mask=                     per-step overrides
+  -- debee:step NAME                               starts a step; its SQL follows. Its settings, each on
+                                                   a line of its own under it, any order:
+  -- debee:explain                                 EXPLAIN (ANALYZE, BUFFERS, SETTINGS): plan, times, buffers
+  -- debee:explain plan                            EXPLAIN without ANALYZE (the query does not run)
+  -- debee:repeat 3                                run N times: median, min, max
+  -- debee:metric                                  numeric columns of the first row become metrics (run.json)
+  -- debee:expect duration_ms warn>50ms bad>2s     check: when a value is a warning / bad (else ok); a
+                                                   threshold is one word: warn|bad, < <= > >= = !=, a number,
+                                                   a unit (ms s min h B kB MB GB TB); expect rows warn>0
+  -- debee:writes                                  runs committed outside a transaction (VACUUM, deletes);
+                                                   only with --allow-writes
+  -- debee:required                                if it fails (or is skipped), the steps after it are skipped
+  -- debee:description / timeout / rows / mask     the step's own (the short form -- debee:step NAME
+                                                   repeat=3 metric explain=plan still works)
   -- debee:foreach [name] [max=N]                  a loop: the SQL up to its first step is the loop query; the
                                                    steps up to -- debee:end run once per row, its columns as
                                                    psql variables (:tenant_id). Or: foreach col in 1, 5 / in :param

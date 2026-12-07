@@ -5,6 +5,15 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0-rc5] - 2026-12-07
+
+### Added
+- **investigate: checks.** `-- debee:expect <metric> warn>50ms bad>2s` under a step says when a value is a warning or bad; anything else is ok. A threshold is one word (`warn`/`bad`, `< <= > >= = !=`, a number, a unit `ms s min h B kB MB GB TB`); several of a level mean any of them (`bad<0 bad>100`). A check can name a column of the step's first row (it becomes a metric of the step), `duration_ms`, `min_ms`, `max_ms`, `rows` (`expect rows warn>0`: a list that should be empty), and for `explain` steps `execution_ms`, `planning_ms`, buffers; a name the step doesn't have is *missing*. In a loop every row is checked. The console marks each step (`· bad n_sum 903 (bad>900)`) and sums up (`Checks: 12 ok, 1 warn, 1 bad`), `report.md` has a *Checks* section (not ok first), `run.json` has `steps[].checks` (metric, value, status, rule, thresholds) and `run.checks`. A bad check doesn't fail the run unless the file says **`-- debee:on-bad fail`** (exit 1).
+- **A step's settings on lines of their own**, in any order, under `-- debee:step name`: `-- debee:explain` (`explain plan`), `-- debee:repeat 3`, `-- debee:metric`, `-- debee:writes`, `-- debee:required`, `-- debee:timeout 30s`, `-- debee:rows 50`, `-- debee:mask a, b`, `-- debee:description …`, `-- debee:expect …`. The same names as the file settings: before the first step they are the file's, under a step the step's. The short form on the step line (`repeat=3 metric`) still works; a setting given twice is an error, a step setting outside a step too.
+
+### Changed
+- **Run files are named after the step, without its number**: `documents.5.csv`, `search-plan.plan.txt`, `other-output.out.txt` (were `02_documents.5.csv` …). A step that moves in the file keeps its files' names, as it keeps its metrics. The report still numbers the steps.
+
 ## [1.8.0-rc4] - 2026-12-07
 
 ### Changed

@@ -31,19 +31,28 @@ set search_path = public;
 select relname, n_live_tup, n_dead_tup, last_autoanalyze
 from pg_stat_user_tables order by n_live_tup desc limit 20;
 
--- debee:step search-plan  explain
+-- debee:step search-plan
+-- debee:explain
 select * from search_documents(:user_id, :'term');
 
--- debee:step search-timing  repeat=5
+-- debee:step search-timing
+-- debee:description The search as the user runs it; the first run is the cold one
+-- debee:repeat 5
+-- debee:expect duration_ms  warn>500ms  bad>2s
 select count(*) from search_documents(:user_id, :'term');
 
--- debee:step documents  metric
-select count(*) as documents, count(*) filter (where deleted_at is null) as active from document;
+-- debee:step documents
+-- debee:metric
+-- debee:expect dead  warn>10000  bad>100000
+select count(*) as documents, count(*) filter (where deleted_at is not null) as dead from document;
 
--- debee:step vacuum  writes timeout=0
+-- debee:step vacuum
+-- debee:writes
+-- debee:timeout 0
 vacuum analyze document;
 
--- debee:step search-plan-after-vacuum  explain
+-- debee:step search-plan-after-vacuum
+-- debee:explain
 select * from search_documents(:user_id, :'term');
 ```
 
@@ -59,24 +68,64 @@ select * from search_documents(:user_id, :'term');
 | `-- debee:rows 200` | Rows stored per result (the total count is always recorded) | `200` |
 | `-- debee:mask a, b` | Columns stored as `#` + a hash; the same value gives the same hash, so you can still see which rows match | |
 | `-- debee:on-error stop` | The first failing step ends the run; the rest is skipped ([When something fails](#when-something-fails)) | `continue` |
+| `-- debee:on-bad fail` | A bad [check](#checks) fails the run (exit 1), for scheduled health checks and CI | `report` |
 
 SQL before the first step (`set search_path = app;`, `set work_mem = '64MB';`) runs at the start of
 every step. A trailing `-- comment` on a `debee:` line is ignored.
 
 ### Steps
 
-`-- debee:step name [options]` starts a step; the SQL up to the next step belongs to it. Names are
-letters, digits, `_ . -` and unique in the file.
+`-- debee:step name` starts a step; the SQL up to the next step belongs to it. Names are letters,
+digits, `_ . -` and unique in the file; a step's metrics and files are named after it, so keep the name
+when you move the step. The step's settings follow on lines of their own, in any order:
 
-| Option | Meaning |
+| Line under the step | Meaning |
 |---|---|
-| `explain` | Runs the statement as `EXPLAIN (ANALYZE, BUFFERS, SETTINGS)` (`SETTINGS` from PostgreSQL 12). The plan goes to the report and to `NN_name.plan.txt` (paste it into explain.dalibo.com or explain.depesz.com); planning / execution time and the top node's buffers become numbers in `run.json`. One statement per `explain` step. |
-| `explain=plan` | `EXPLAIN` without `ANALYZE`: the plan of a query that would take too long to run. |
-| `repeat=N` | Runs the step N times in one session: every time, the median, min and max. The first run is often the cold one. |
-| `metric` | The numeric columns of the first row become metrics (`documents.active` in `run.json`), for comparing runs. |
-| `writes` | The step changes something (`vacuum analyze`, deleting temporary data, `analyze`) — see below. |
-| `required` | The steps after it only make sense if it ran: when it fails, or is skipped (a `writes` step without `--allow-writes`), the rest is skipped. |
-| `timeout=30s`, `rows=N`, `mask=a,b` | This step's own timeout, row limit, masked columns (added to the file's). |
+| `-- debee:description Text` | Shown with the step in the report (repeatable) |
+| `-- debee:explain` | Runs the statement as `EXPLAIN (ANALYZE, BUFFERS, SETTINGS)` (`SETTINGS` from PostgreSQL 12). The plan goes to the report and to `name.plan.txt` (paste it into explain.dalibo.com or explain.depesz.com); planning / execution time and the top node's buffers become numbers in `run.json`. One statement per `explain` step (a `set` belongs before the first step). |
+| `-- debee:explain plan` | `EXPLAIN` without `ANALYZE`: the plan of a query that would take too long to run. |
+| `-- debee:repeat 5` | Runs the step N times in one session: every time, the median, min and max. The first run is often the cold one. |
+| `-- debee:metric` | The numeric columns of the first row become metrics (`documents.active` in `run.json`), for comparing runs. |
+| `-- debee:expect name warn>… bad>…` | What the value should be: [Checks](#checks). Repeatable, one metric per line. |
+| `-- debee:writes` | The step changes something (`vacuum analyze`, deleting temporary data, `analyze`) — see below. |
+| `-- debee:required` | The steps after it only make sense if it ran: when it fails, or is skipped (a `writes` step without `--allow-writes`), the rest is skipped. |
+| `-- debee:timeout 30s`, `-- debee:rows 50`, `-- debee:mask a, b` | This step's own timeout, row limit, masked columns (added to the file's). |
+
+The same settings fit on the step line too (`-- debee:step search repeat=5 metric explain=plan
+timeout=30s`), except `description` and `expect`; a setting given twice is an error.
+
+### Checks
+
+A number alone doesn't say whether it is good. `-- debee:expect` under a step says when a value is a
+warning or bad; anything else is ok:
+
+```sql
+-- debee:step overview
+-- debee:expect cache_hit_pct         warn<99  bad<95
+-- debee:expect oldest_transaction_s  warn>60  bad>600
+-- debee:expect waiting_on_locks      bad>0
+select …
+
+-- debee:step needs-vacuum
+-- debee:expect rows  warn>0                         -- a list that should be empty
+select …
+```
+
+- A threshold is one word: `warn` or `bad`, an operator (`<` `<=` `>` `>=` `=` `!=`) and a number, with
+  an optional unit: `ms`, `s`, `min`, `h` for times (`warn>50ms`, `bad>2s`), `B`, `kB`, `MB`, `GB`,
+  `TB` for sizes (`bad>500MB`). No spaces inside it (`warn > 50` is rejected), any spaces between.
+- Several thresholds of a level: any of them makes it that level (`bad<0 bad>100` = outside 0–100).
+  `bad` wins over `warn`.
+- What can be checked: a column of the step's first row (it becomes a metric of the step), the step's
+  `duration_ms`, `min_ms`, `max_ms`, `rows`, and for `explain` steps `execution_ms`, `planning_ms`,
+  `shared_hit`, `shared_read`. A name the step doesn't have is **missing** (a typo, or a column that
+  isn't a number).
+- In a loop, every loop row is checked on its own.
+- The console marks each step (`· checks ok`, `· bad n_sum 903 (bad>900)`) and sums them up
+  (`Checks: 12 ok, 1 warn, 1 bad`); `report.md` lists them in a *Checks* section, the ones that are
+  not ok first; `run.json` has `checks` per step run and the counts in `run.checks`.
+- A bad check is a finding, not an error: the run stays `ok`. With `-- debee:on-bad fail` a bad
+  check fails it (exit 1). A failing or skipped step is not checked.
 
 ### Loops
 
@@ -92,10 +141,13 @@ select tenant_id, count(*) from document group by 1;
 -- debee:foreach tenant
 select tenant_id, code from tenant where active order by tenant_id;
 
--- debee:step documents  metric
+-- debee:step documents
+-- debee:metric
 select count(*) as documents from document where tenant_id = :tenant_id;
 
--- debee:step search-plan  explain
+-- debee:step search-plan
+-- debee:explain
+-- debee:expect execution_ms  warn>200ms  bad>1s      -- checked for every tenant
 select * from search_documents(:tenant_id, :'term');
 -- debee:end
 
@@ -120,7 +172,7 @@ What changes in the results:
 | | |
 |---|---|
 | Console | `documents [tenant_id=5]` — the step and the first loop column |
-| Files | `02_documents.5.csv`, `03_search-plan.12.plan.txt`; the loop query's rows in `foreach_tenant.csv`. Characters other than letters, digits, `_ . -` become `_`; labels that end up as the same name (`Acme Corp`, `Acme_Corp`, or `ACME` / `Acme` on Windows) get `-2`, `-3` |
+| Files | `documents.5.csv`, `search-plan.12.plan.txt`; the loop query's rows in `foreach_tenant.csv`. Characters other than letters, digits, `_ . -` become `_`; labels that end up as the same name (`Acme Corp`, `Acme_Corp`, or `ACME` / `Acme` on Windows) get `-2`, `-3` |
 | Report | a section per loop: its rows, then per step a table with one row per loop row (status, time, rows, metrics) to compare them; then the details of every run |
 | `run.json` | `loops` (`values`, `labels`, status); each step run has `label`, `label_column` and `loop_row` (the row's values) |
 | Metrics | labelled: `documents.documents{tenant_id=5}`, `search-plan.execution_ms{tenant_id=12}` |
@@ -211,7 +263,7 @@ Other things a step can do, and what you get:
 | hits `statement_timeout` / `lock_timeout` | error `57014` / `55P03`; the next step runs |
 | kills its own session, or an admin does (`pg_terminate_backend`) | error with the FATAL (`57P01`); the next step gets a new session |
 | `\q` before its end | error: *the step stopped before its end* (also for `\o`, which sends the output elsewhere) |
-| prints something that isn't a result: `\echo`, `copy … to stdout`, a table after `\pset format aligned` | ok; the text is in the report under *Other output* and in `NN_name.out.txt` |
+| prints something that isn't a result: `\echo`, `copy … to stdout`, a table after `\pset format aligned` | ok; the text is in the report under *Other output* and in `name.out.txt` |
 | `\prompt`, `copy … from stdin` | error: a step gets no input, so it can't wait for any |
 | raises thousands of notices | the first 200 are stored, the report says how many there were |
 | returns millions of rows | psql fetches them in batches (`FETCH_COUNT`), debee keeps `rows` of them and counts the rest; neither holds the whole result in memory |
@@ -228,8 +280,8 @@ investigations/runs/slow-search/
 ├── 2026-12-06_143012_prod/
 │   ├── report.md               everything, readable: start here
 │   ├── run.json                the same as data
-│   ├── 01_table-sizes.csv      one CSV per result (_1, _2 … when a step returns several)
-│   ├── 02_search-plan.plan.txt
+│   ├── table-sizes.csv         one CSV per result (_1, _2 … when a step returns several)
+│   ├── search-plan.plan.txt
 │   └── ...
 └── 2026-12-06_143012_prod.zip  the folder, to hand over
 ```
@@ -249,16 +301,17 @@ table of the steps, then per step its SQL, status, times, error, notices, plan a
 the end the server settings that matter for performance (`shared_buffers`, `work_mem`,
 `random_page_cost`, `effective_cache_size`, `jit`, …) and the extensions.
 
-**`run.json`**: the same as data — `run` (with `status` and `stopped`), `database`, `steps` (status,
+**`run.json`**: the same as data — `run` (with `status`, `stopped` and the `checks` counts), `database`, `steps` (status,
 error, `sqlstate`, `exit_code`, `error_line`, `failed_run`, messages and `messages_dropped`, `output`,
 `duration_ms`, `runs_ms`, `min_ms` / `max_ms`, `rows`, `plan` with `planning_ms`, `execution_ms`,
-`shared_hit`, `shared_read` …, `tags` such as `DELETE 3`, `error_in_preamble`; in a loop `label`,
+`shared_hit`, `shared_read` …, `tags` such as `DELETE 3`, `error_in_preamble`, `checks` (metric, value,
+`status` ok / warn / bad / missing, `rule`, `thresholds`); in a loop `label`,
 `label_column` and `loop_row`), `loops` (status, error, `source` `query` / `list` / `param` and `param`,
 `columns`, `values`, `labels`, `files`) and `metrics`, one flat object of every number of the run
 (`search-plan.execution_ms`, `documents.active`, …) for comparing runs over time. Parameters whose name
 is a masked column (and the list of a loop over a masked column) are masked in `run.params` too.
 
-**`NN_name.out.txt`**: text a step printed outside a result (`\echo`, `copy … to stdout`).
+**`name.out.txt`**: text a step printed outside a result (`\echo`, `copy … to stdout`).
 
 Times are measured by psql (`\timing`), so they include the network round trip but not the connection.
 
