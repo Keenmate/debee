@@ -152,6 +152,8 @@ See [Operations → Production Confirmation](operations.md#production-confirmati
 | Variable | Purpose | Example |
 |----------|---------|---------|
 | `DBTESTSDIR` | Folder with the `runTests` tests (default `tests`) | `db/tests` |
+| `DBINVESTIGATIONS` | Investigation files `investigate` runs without `--investigation` ([Investigations](investigations.md)) | `investigations/search.sql;investigations/locks.sql` |
+| `DBINVESTIGATIONRUNSDIRECTORY` | Where the investigation runs go (default `investigations/runs`) | `D:/runs` |
 
 See [Testing](testing.md).
 

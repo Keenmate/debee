@@ -97,4 +97,5 @@ python debee.py -o updateDatabase
 | [Version Table](docs/version-table.md) | Database object tracking, output formats, HTML dashboard |
 | [Cross-Platform](docs/cross-platform.md) | CLI reference for ps1/sh/py, platform guidance |
 | [Updating](docs/updating.md) | `updateDebee`, release layout, `DEBEESCRIPTS` / `DEBEEFEATURES`, update check |
+| [Investigations](docs/investigations.md) | `investigate`: diagnostic queries in one run, results + report to hand over |
 | [Changelog](CHANGELOG.md) | Version history and migration notes |

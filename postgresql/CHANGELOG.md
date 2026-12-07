@@ -5,6 +5,12 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0-rc1] - 2026-12-07
+
+### Added
+- **`investigate` operation and investigation files**: one `.sql` file holds every diagnostic query of an investigation, split into steps by `-- debee:step name [options]`; one run returns everything instead of a query-by-query round trip through a corporate environment. File settings: `-- debee:investigation` (title), `description`, `param name = value` (psql variable, `--param` / `-Param` overrides), `timeout` (default 5min), `lock-timeout` (default 5s), `rows` (default 200 per result), `mask` (columns stored as a hash). Step options: `explain` (`EXPLAIN (ANALYZE, BUFFERS, SETTINGS)`; plan, planning / execution time, buffers), `explain=plan`, `repeat=N` (median / min / max), `metric` (numeric columns become metrics), `writes`, `timeout=` / `rows=` / `mask=`. SQL before the first step runs at the start of every step. Every step runs in its own psql session in a read-only transaction with the timeouts; a failing step is recorded with the line of the investigation file and the next one runs. **`writes` steps** (VACUUM ANALYZE, deleting temporary data) run committed outside a transaction and only with **`--allow-writes` / `-AllowWrites`**; production then asks for confirmation, a read-only investigation doesn't. Results in `DBINVESTIGATIONRUNSDIRECTORY` (default `investigations/runs`)/`<file>/<date_time>_<env>/`: `report.md` (run, database, step table, per step SQL / times / errors / plans / results, server settings), `run.json` (the same as data plus a flat `metrics` object for comparing runs), a CSV per result, the plans, and a zip of the folder to hand over. **`--investigation` / `-Investigation`** names the files, else **`DBINVESTIGATIONS`**. Exit 1 when a step failed. One Python program (`DEBEE_INVESTIGATE_PY`) embedded in all three scripts. New doc `docs/investigations.md`, `ai/investigations.txt`. Scenario `investigate`.
+- `checkProject` knows `DBINVESTIGATIONS` / `DBINVESTIGATIONRUNSDIRECTORY` and the `investigate` operation, reports investigation files that don't exist and warns when the runs folder is not ignored by git (it holds query results, possibly from production).
+
 ## [1.7.0] - 2026-12-06
 
 ### Added

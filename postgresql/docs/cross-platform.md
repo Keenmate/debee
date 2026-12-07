@@ -56,6 +56,9 @@ All implementations also require PostgreSQL client tools (`psql`, `pg_restore`) 
   [-ToVersion <string>]         # Release for updateDebee (default: the latest)
   [-Force]                      # updateDebee: overwrite files changed locally
   [-Online]                     # checkProject: also connect read-only to the environment
+  [-Investigation <string[]>]   # investigate: investigation file(s), ; separated
+  [-Param <string[]>]           # investigate: override a -- debee:param (name=value,...)
+  [-AllowWrites]                # investigate: also run the steps marked writes
   [-Version] [-V]               # Print version and exit
   [-Help] [-h] [-?]             # Show help and exit
   [-Llm]                        # Print full CLI reference for LLM/AI assistants
@@ -176,6 +179,8 @@ All three implementations support the same set of operations:
 - `runTests`
 - `fullService`
 - `updateDebee` (on its own, see [Updating](updating.md))
+- `checkProject`
+- `investigate` (see [Investigations](investigations.md))
 
 ## Implementation Differences
 

@@ -82,6 +82,8 @@ Safety:
 
 Tests:
   DBTESTSDIR                Folder with the runTests tests         Default: tests
+  DBINVESTIGATIONS          Investigation files (; separated)      Example: investigations/search.sql
+  DBINVESTIGATIONRUNSDIRECTORY  Where investigation runs go        Default: investigations/runs
 
 Self-update (→ updating.txt):
   DEBEESCRIPTS              Orchestrators updateDebee keeps        Values: ps1;sh;py

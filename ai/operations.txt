@@ -18,6 +18,7 @@ runTests                Runs test files and suites (→ testing.txt)
 fullService             Runs: recreate → restore → pre-update → update → post-update
 updateDebee             Updates debee itself in the project folder (→ updating.txt)
 checkProject            Read-only checks of env files, migrations, history, tests (--online: the DB)
+investigate             Runs investigation files: steps, results, plans, report + zip (→ investigations.txt)
 
 RUNNING OPERATIONS
 ------------------

@@ -4,7 +4,7 @@ Debee - PostgreSQL Migration Orchestrator (Python Version)
 Pure orchestration script - all database logic lives in external SQL files
 """
 
-__version__ = "1.7.0"
+__version__ = "1.8.0-rc1"
 
 import os
 import sys
@@ -49,6 +49,7 @@ class Operation(Enum):
     FULL_SERVICE = "fullService"
     UPDATE_DEBEE = "updateDebee"
     CHECK_PROJECT = "checkProject"
+    INVESTIGATE = "investigate"
 
 @dataclass
 class TestManifest:
@@ -760,9 +761,11 @@ KNOWN_KEYS = {
     "DBVERSIONTABLEFORMATS", "DBVERSIONTABLEOUTPUTFOLDER", "DBVERSIONTABLEFILENAME", "DBDIFFTOOL",
     "DBADHOCDIRECTORY", "DBPSQLFILE", "DBPGRESTOREFILE", "DBPRODENVIRONMENT", "DBTESTSDIR", "DBOPERATIONS",
     "DBPSQLVARS", "DEBEESCRIPTS", "DEBEEFEATURES", "DEBEEUPDATECHECK", "DEBEEUPDATEURL", "DEBEEBASEENV",
+    "DBINVESTIGATIONS", "DBINVESTIGATIONRUNSDIRECTORY",
 }
 OPERATIONS = {"recreateDatabase", "restoreDatabase", "updateDatabase", "preUpdateScripts", "postUpdateScripts",
-              "prepareVersionTable", "execSql", "runTests", "fullService", "updateDebee", "checkProject"}
+              "prepareVersionTable", "execSql", "runTests", "fullService", "updateDebee", "checkProject",
+              "investigate"}
 ON_VALUES = ("true", "1", "on", "yes")
 SEVERITIES = ("ERROR", "WARNING", "NOTE")
 TRANSACTION_STATEMENT = re.compile(r"^\s*(set\s+(local\s+)?search_path\b|begin\s*;|commit\s*;|rollback\s*;|"
@@ -957,7 +960,7 @@ def check_environment(report, name, use_git, migration_numbers):
     for key in ("DBRECREATESCRIPT",):
         if values.get(key) and not Path(values[key]).is_file():
             report.add(sources[key], "ERROR", "%s names %s, which does not exist" % (key, values[key]))
-    for key in ("DBPREUPDATESCRIPTS", "DBPOSTUPDATESCRIPTS"):
+    for key in ("DBPREUPDATESCRIPTS", "DBPOSTUPDATESCRIPTS", "DBINVESTIGATIONS"):
         for script in script_list(values.get(key)):
             if not Path(script).is_file():
                 report.add(sources[key], "ERROR", "%s names %s, which does not exist" % (key, script))
@@ -1189,10 +1192,16 @@ def main(argv=None):
                          if p.is_file() and MIGRATION_PATTERN.match(p.name)]
     names = [arguments.environment] if arguments.environment else discover_environments()
     selected_values = None
+    runs_directories = set()
     for name in names:
         values = check_environment(report, name, use_git, migration_numbers)
+        runs_directories.add((values or {}).get("DBINVESTIGATIONRUNSDIRECTORY") or "investigations/runs")
         if name == arguments.environment:
             selected_values = values
+    for runs in sorted(runs_directories):
+        if use_git and Path(runs).is_dir() and not is_ignored(runs):
+            report.add(runs, "WARNING", "investigation runs are not ignored by git: they hold query results, "
+                                        "possibly from production (add %s/ to .gitignore)" % runs.rstrip("/"))
     if not arguments.environment and "" not in names:
         report.add("environments", "WARNING", "no debee.env: a run without -e stops")
     check_migrations(report, migration_numbers)
@@ -1210,6 +1219,779 @@ def main(argv=None):
         ", online: " + ("-e " + arguments.environment if arguments.environment else "default") if arguments.online else "")
     report.print(header)
     return 1 if report.count("ERROR") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+'''
+
+# investigate: runs investigation files, run in-process by investigate().
+# Keep byte-identical with DEBEE_INVESTIGATE_PY in debee.sh and debee.ps1 (both run it with Python).
+DEBEE_INVESTIGATE_PY = r'''
+# debee investigate: runs the steps of investigation files and stores the results (Python 3.7+, standard library only)
+# Keep byte-identical with DEBEE_INVESTIGATE_PY in debee.py, debee.sh and debee.ps1.
+#   [--file PATH ...] [--param NAME=VALUE ...] [-v NAME=VALUE ...] [--allow-writes] [--environment NAME]
+#   [--debee-version X] [--no-color]
+# Connection: PG* with DBDESTDB and DBPSQLFILE from the process environment (the orchestrator loaded the env
+# files). Without --file: the files in DBINVESTIGATIONS. Results: DBINVESTIGATIONRUNSDIRECTORY (default
+# investigations/runs)/<file stem>/<YYYY-MM-DD_HHMMSS>_<environment>/ and a zip next to it. Each step runs in its
+# own psql session, read-only unless it is marked writes (those run only with --allow-writes). Exit 1 when a step
+# failed, 2 when a file cannot be read.
+import argparse
+import csv
+import datetime
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+FORMAT_VERSION = 1
+DEFAULTS = {"timeout": "5min", "lock-timeout": "5s", "rows": 200}
+DIRECTIVE = re.compile(r"^\s*--\s*debee:([a-z-]+)(?:[ \t]+(.*?))?\s*$")
+TRAILING_COMMENT = re.compile(r"\s+--(\s.*)?$")
+STEP_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+PARAM_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+DURATION = re.compile(r"^\d+(ms|s|min|h)?$")
+FILE_DIRECTIVES = ("investigation", "description", "param", "timeout", "lock-timeout", "rows", "mask")
+FIELD_SEPARATOR, RECORD_SEPARATOR, NULL_MARK = "\x1f", "\x00", "\x02"
+RUN_MARK = re.compile(r"^@@debee:run (\d+)@@$")
+TIME_LINE = re.compile(r"^Time: ([0-9.,]+) ms")
+FOOTER = re.compile(r"^\((\d+) rows?\)$")
+COMMAND_TAG = re.compile(r"^[A-Z][A-Z ]*[A-Z](?: \d+)*$")
+PSQL_LOCATION = re.compile(r"^psql:[^\n]*?:(\d+): ")
+SETTINGS = ("shared_buffers", "effective_cache_size", "work_mem", "maintenance_work_mem", "random_page_cost",
+            "seq_page_cost", "effective_io_concurrency", "default_statistics_target", "max_parallel_workers_per_gather",
+            "max_parallel_workers", "max_worker_processes", "max_connections", "jit", "autovacuum", "track_io_timing",
+            "shared_preload_libraries", "server_encoding", "TimeZone")
+CONTEXT_SQL = """select json_build_object(
+  'server_version', current_setting('server_version'),
+  'server_version_num', current_setting('server_version_num')::int,
+  'database', current_database(), 'user', current_user,
+  'server_address', host(inet_server_addr()), 'server_port', inet_server_port(),
+  'database_size_bytes', pg_database_size(current_database()),
+  'server_started', pg_postmaster_start_time(), 'server_now', now(),
+  'stats_reset', (select stats_reset from pg_stat_database where datname = current_database()),
+  'settings', (select json_object_agg(name, current_setting(name) order by name) from pg_settings
+               where name in (%s)),
+  'extensions', (select json_object_agg(extname, extversion order by extname) from pg_extension),
+  'version_table', to_regclass('__version') is not null)""" % ", ".join("'%s'" % name for name in SETTINGS)
+VERSION_SQL = """select json_build_object('component', component, 'version', version, 'title', title,
+  'started', execution_started, 'finished', execution_finished)
+from __version order by execution_started desc, version_id desc limit 1"""
+
+
+class InvestigationError(Exception):
+    pass
+
+
+class Step:
+    def __init__(self, number, name, line):
+        self.number, self.name, self.line = number, name, line
+        self.explain = None  # "analyze" / "plan"
+        self.repeat, self.metric, self.writes = 1, False, False
+        self.timeout = self.rows = None
+        self.mask = []
+        self.lines = []  # (file line, text)
+
+    def sql(self):
+        """The step's SQL with a closing ';' (psql would join an unterminated statement with what follows)"""
+        lines = [text for _, text in self.lines]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        for index in range(len(lines) - 1, -1, -1):
+            code = lines[index].split("--", 1)[0].rstrip()
+            if code:
+                if not code.endswith(";"):
+                    lines[index] = code + ";" + lines[index][len(code):]
+                break
+        return lines
+
+
+class Investigation:
+    def __init__(self, path):
+        self.path = path
+        self.title = path.stem
+        self.description = []
+        self.params = {}  # name -> value, in file order
+        self.timeout, self.lock_timeout, self.rows = DEFAULTS["timeout"], DEFAULTS["lock-timeout"], DEFAULTS["rows"]
+        self.mask = []
+        self.preamble = []  # (file line, text): SQL before the first step, run at the start of every step
+        self.steps = []
+
+
+def split_list(value):
+    return [item.strip() for item in re.split(r"[,\s]+", value or "") if item.strip()]
+
+
+def parse_duration(value, where):
+    value = value.strip()
+    if not DURATION.match(value):
+        raise InvestigationError("%s: %r is not a duration (30s, 500ms, 5min, 1h, 0 = none)" % (where, value))
+    return value
+
+
+def parse_count(value, where, minimum):
+    if not re.match(r"^\d+$", value.strip()) or int(value) < minimum:
+        raise InvestigationError("%s: %r must be a number >= %d" % (where, value, minimum))
+    return int(value)
+
+
+def parse_step_options(step, tokens, where):
+    for token in tokens:
+        key, _, value = token.partition("=")
+        if key == "explain":
+            if value not in ("", "plan"):
+                raise InvestigationError("%s: explain or explain=plan, not %s" % (where, token))
+            step.explain = "plan" if value else "analyze"
+        elif key == "repeat":
+            step.repeat = parse_count(value, where + " repeat", 1)
+        elif key in ("metric", "writes") and not value:
+            setattr(step, key, True)
+        elif key == "timeout" and value:
+            step.timeout = parse_duration(value, where + " timeout")
+        elif key == "rows" and value:
+            step.rows = parse_count(value, where + " rows", 0)
+        elif key == "mask" and value:
+            step.mask = split_list(value)
+        else:
+            raise InvestigationError("%s: unknown step option %r (explain, explain=plan, repeat=N, metric, writes, "
+                                     "timeout=, rows=, mask=)" % (where, token))
+
+
+def parse_investigation(path):
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as error:
+        raise InvestigationError("%s: %s" % (path, error.strerror or error))
+    investigation = Investigation(path)
+    names = set()
+    for number, line in enumerate(text.splitlines(), 1):
+        where = "%s:%d" % (path.as_posix(), number)
+        match = DIRECTIVE.match(line)
+        if not match:
+            target = investigation.steps[-1].lines if investigation.steps else investigation.preamble
+            target.append((number, line))
+            continue
+        name, value = match.group(1), TRAILING_COMMENT.sub("", match.group(2) or "").strip()
+        if name == "step":
+            tokens = value.split()
+            if not tokens or not STEP_NAME.match(tokens[0]):
+                raise InvestigationError("%s: -- debee:step needs a name (letters, digits, _ . -)" % where)
+            if tokens[0] in names:
+                raise InvestigationError("%s: a second step named %s" % (where, tokens[0]))
+            names.add(tokens[0])
+            step = Step(len(investigation.steps) + 1, tokens[0], number)
+            parse_step_options(step, tokens[1:], where)
+            investigation.steps.append(step)
+        elif name not in FILE_DIRECTIVES:
+            raise InvestigationError("%s: unknown directive debee:%s" % (where, name))
+        elif investigation.steps:
+            raise InvestigationError("%s: debee:%s belongs before the first step" % (where, name))
+        elif name == "investigation":
+            investigation.title = value or investigation.title
+        elif name == "description":
+            investigation.description.append(value)
+        elif name == "param":
+            param, separator, param_value = value.partition("=")
+            param = param.strip()
+            if not separator or not PARAM_NAME.match(param):
+                raise InvestigationError("%s: -- debee:param name = value" % where)
+            investigation.params[param] = param_value.strip()
+        elif name == "timeout":
+            investigation.timeout = parse_duration(value, where)
+        elif name == "lock-timeout":
+            investigation.lock_timeout = parse_duration(value, where)
+        elif name == "rows":
+            investigation.rows = parse_count(value, where, 0)
+        elif name == "mask":
+            investigation.mask += split_list(value)
+    if not investigation.steps:
+        raise InvestigationError("%s: no -- debee:step" % path.as_posix())
+    for step in investigation.steps:
+        if not any(text.split("--", 1)[0].strip() for _, text in step.lines):
+            raise InvestigationError("%s:%d: step %s has no SQL" % (path.as_posix(), step.line, step.name))
+    return investigation
+
+
+# --------------------------------------------------------------------------- psql
+
+def psql_command():
+    return os.environ.get("DBPSQLFILE") or "psql"
+
+
+def psql_env():
+    env = dict(os.environ)
+    env["PGDATABASE"] = os.environ.get("DBDESTDB") or os.environ.get("PGDATABASE", "")
+    env["PGAPPNAME"] = "debee investigate"
+    return env
+
+
+def psql_json(sql):
+    try:
+        result = subprocess.run([psql_command(), "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=psql_env(),
+                                universal_newlines=True, encoding="utf-8", errors="replace")
+    except OSError as error:
+        return None, str(error)
+    if result.returncode != 0:
+        return None, " ".join(result.stderr.split()) or "psql exit %d" % result.returncode
+    return json.loads(result.stdout.strip() or "null"), None
+
+
+def psql_quote(value):
+    """A value for \\set in single quotes (psql's escapes for meta-command arguments)"""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def sql_literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def build_script(investigation, step, params, server_version_num):
+    """The psql file of one step and, per line of it, the line of the investigation file it comes from"""
+    lines, origin = [], []
+
+    def add(text, line=None):
+        for part in text.split("\n"):
+            lines.append(part)
+            origin.append(line)
+
+    add("\\set QUIET on")
+    add("\\pset format unaligned")
+    add("\\pset fieldsep '\\x1f'")
+    add("\\pset recordsep_zero")
+    add("\\pset footer on")
+    add("\\pset null '\\x02'")
+    for name, value in params.items():
+        add("\\set %s %s" % (name, psql_quote(value)))
+    add("set statement_timeout = %s;" % sql_literal(step.timeout or investigation.timeout))
+    add("set lock_timeout = %s;" % sql_literal(investigation.lock_timeout))
+    if not step.writes:
+        add("set default_transaction_read_only = on;")
+        add("begin transaction read only;")
+    for line, text in investigation.preamble:
+        add(text, line)
+    add("\\set QUIET off")
+    sql = step.sql()
+    if step.explain:
+        options = ["analyze", "buffers"] if step.explain == "analyze" else []
+        if server_version_num >= 120000:
+            options.append("settings")
+        prefix = "explain (%s) " % ", ".join(options) if options else "explain "
+        sql = [prefix + sql[0]] + sql[1:] if sql else sql
+    for run in range(1, step.repeat + 1):
+        add("\\echo @@debee:run %d@@" % run)
+        add("\\timing on")
+        first = step.lines[0][0]
+        for offset, text in enumerate(sql):
+            lines.append(text)
+            origin.append(first + offset)
+        add("\\timing off")
+    add("\\set QUIET on")
+    if not step.writes:
+        add("rollback;")
+    return "\n".join(lines) + "\n", origin
+
+
+def parse_output(text):
+    """psql's stdout -> runs: [{"results": [[header, rows, total]], "times": [ms], "tags": [..]}]"""
+    text = text.replace("\r\n", "\n")
+    runs, position = [], 0
+    current = None
+    while position < len(text):
+        newline = text.find("\n", position)
+        newline = len(text) if newline < 0 else newline
+        record_end = text.find(RECORD_SEPARATOR, position)
+        line = text[position:newline]
+        if record_end < 0 or newline < record_end:
+            match = RUN_MARK.match(line)
+            if match:
+                current = {"results": [], "times": [], "tags": []}
+                runs.append(current)
+            elif current is not None and TIME_LINE.match(line):
+                current["times"].append(float(TIME_LINE.match(line).group(1).replace(",", ".")))
+            elif current is not None and COMMAND_TAG.match(line):
+                current["tags"].append(line)
+            position = newline + 1
+            continue
+        # a result set: header, rows, footer, each record ended by \0
+        records = []
+        while position < len(text):
+            end = text.find(RECORD_SEPARATOR, position)
+            end = len(text) if end < 0 else end
+            record = text[position:end]
+            position = end + 1
+            footer = FOOTER.match(record)
+            if footer and records:
+                header = records[0].split(FIELD_SEPARATOR) if records[0] else []
+                rows = [[None if value == NULL_MARK else value for value in row.split(FIELD_SEPARATOR)]
+                        for row in records[1:]]
+                if current is not None:
+                    current["results"].append([header, rows, int(footer.group(1))])
+                break
+            records.append(record)
+    return runs
+
+
+def map_messages(stderr, origin, path):
+    """psql's stderr with the lines of the investigation file instead of the temporary file"""
+    messages = []
+    for line in stderr.replace("\r\n", "\n").splitlines():
+        match = PSQL_LOCATION.match(line)
+        if match:
+            index = int(match.group(1)) - 1
+            source = origin[index] if 0 <= index < len(origin) else None
+            line = ("%s:%d: " % (path, source) if source else "") + line[match.end():]
+        if line.strip():
+            messages.append(line)
+    return messages
+
+
+def mask_value(value):
+    return None if value is None else "#" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:10]
+
+
+def number(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result == result and result not in (float("inf"), float("-inf")) else None
+
+
+def plan_metrics(plan_lines):
+    """Planning / execution time and the top node's buffers (the first Buffers line before Planning:)"""
+    metrics, in_tree, buffers_read = {}, True, False
+    for line in plan_lines:
+        stripped = line.strip()
+        if stripped == "Planning:":
+            in_tree = False
+        for label, key in (("Planning Time:", "planning_ms"), ("Execution Time:", "execution_ms")):
+            if stripped.startswith(label):
+                metrics[key] = float(stripped[len(label):].split()[0])
+        if in_tree and not buffers_read and stripped.startswith("Buffers:"):
+            buffers_read, kind = True, "shared"
+            for found_kind, name, count in re.findall(r"(shared|local|temp)?\s*(hit|read|dirtied|written)=(\d+)",
+                                                      stripped):
+                kind = found_kind or kind
+                metrics["%s_%s" % (kind, name)] = int(count)
+    return metrics
+
+
+# --------------------------------------------------------------------------- running
+
+class Console:
+    def __init__(self, color):
+        self.colors = {"ok": "\033[0;32m", "error": "\033[0;31m", "skipped": "\033[1;33m", "dim": "\033[0;36m"} \
+            if color else {}
+
+    def paint(self, kind, text):
+        return self.colors[kind] + text + "\033[0m" if kind in self.colors else text
+
+
+def run_step(investigation, step, params, variables, server_version_num, allow_writes):
+    result = {"number": step.number, "name": step.name, "line": step.line,
+              "options": {"explain": step.explain, "repeat": step.repeat, "metric": step.metric, "writes": step.writes,
+                          "timeout": step.timeout or investigation.timeout,
+                          "rows": investigation.rows if step.rows is None else step.rows},
+              "status": "ok", "error": None, "messages": [], "files": [], "metrics": {}}
+    if step.writes and not allow_writes:
+        result["status"], result["error"] = "skipped", "writes: runs only with --allow-writes"
+        return result, [], []
+    script, origin = build_script(investigation, step, params, server_version_num)
+    handle, script_path = tempfile.mkstemp(prefix="debee-investigate-", suffix=".sql")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(script)
+        command = [psql_command(), "-X", "-v", "ON_ERROR_STOP=1"]
+        for name, value in variables:
+            command += ["-v", "%s=%s" % (name, value)]
+        completed = subprocess.run(command + ["-f", script_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   env=psql_env())
+    except OSError as error:
+        result["status"], result["error"] = "error", str(error)
+        return result, [], []
+    finally:
+        try:
+            os.remove(script_path)
+        except OSError:
+            pass
+    stdout = completed.stdout.decode("utf-8", errors="replace")
+    messages = map_messages(completed.stderr.decode("utf-8", errors="replace"), origin, investigation.path.as_posix())
+    runs = parse_output(stdout)
+    result["messages"] = messages
+    if completed.returncode != 0:
+        result["status"] = "error"
+        errors = [message for message in messages if "ERROR:" in message or "FATAL:" in message]
+        result["error"] = (errors or messages or ["psql exit %d" % completed.returncode])[0]
+    times = [sum(run["times"]) for run in runs if run["times"]]
+    if completed.returncode != 0 and runs and len(times) == len(runs):
+        times = times[:-1]  # the failed run's time is no measurement
+    if times:
+        result["runs_ms"] = [round(value, 3) for value in times]
+        result["duration_ms"] = round(statistics.median(times), 3)
+        if len(times) > 1:
+            result["min_ms"], result["max_ms"] = round(min(times), 3), round(max(times), 3)
+    last = runs[-1] if runs else {"results": [], "tags": []}
+    result["tags"] = last["tags"]
+    plan = []
+    if step.explain and last["results"]:
+        plan = [row[0] or "" for row in last["results"][-1][1]]
+        result["plan"] = plan_metrics(plan)
+        if step.explain == "analyze":
+            result["plan_runs_ms"] = []
+            for run in runs:
+                if run["results"]:
+                    execution = plan_metrics([row[0] or "" for row in run["results"][-1][1]]).get("execution_ms")
+                    if execution is not None:
+                        result["plan_runs_ms"].append(execution)
+        results = []
+    else:
+        results = last["results"]
+    limit = result["options"]["rows"]
+    masked = {name.lower() for name in investigation.mask + step.mask}
+    stored = []
+    for header, rows, total in results:
+        positions = [index for index, column in enumerate(header) if column.lower() in masked]
+        kept = []
+        for row in rows[:limit]:
+            row = list(row)
+            for index in positions:
+                if index < len(row):
+                    row[index] = mask_value(row[index])
+            kept.append(row)
+        stored.append({"columns": header, "rows": kept, "total": total, "masked": [header[i] for i in positions]})
+    result["result_sets"] = [{"columns": item["columns"], "rows": item["total"], "stored": len(item["rows"]),
+                              "masked": item["masked"]} for item in stored]
+    result["rows"] = stored[-1]["total"] if stored else None
+    if step.metric and stored and stored[-1]["rows"]:
+        for column, value in zip(stored[-1]["columns"], stored[-1]["rows"][0]):
+            if column.lower() not in masked and number(value) is not None:
+                result["metrics"][column] = number(value)
+    return result, stored, plan
+
+
+def step_metrics(result):
+    metrics = {}
+    for key in ("duration_ms", "min_ms", "max_ms", "rows"):
+        if result.get(key) is not None:
+            metrics[key] = result[key]
+    for key, value in (result.get("plan") or {}).items():
+        metrics[key] = value
+    metrics.update(result["metrics"])
+    return {"%s.%s" % (result["name"], key): value for key, value in metrics.items()}
+
+
+def git_commit(folder):
+    try:
+        head = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=str(folder), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, universal_newlines=True)
+        if head.returncode != 0:
+            return None
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=str(folder), stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, universal_newlines=True)
+        return head.stdout.strip() + ("-dirty" if dirty.stdout.strip() else "")
+    except OSError:
+        return None
+
+
+# --------------------------------------------------------------------------- report
+
+def markdown_cell(value, limit=300):
+    if value is None:
+        return "*NULL*"
+    value = value if len(value) <= limit else value[:limit] + " …"
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\r", "").replace("\n", "<br>") or " "
+
+
+def format_ms(value):
+    if value is None:
+        return "-"
+    if value >= 1000:
+        return "%.2f s" % (value / 1000)
+    return "%.1f ms" % value
+
+
+def format_bytes(value):
+    if value is None:
+        return "-"
+    for unit in ("B", "kB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return ("%d %s" if unit == "B" else "%.1f %s") % (value, unit)
+        value /= 1024.0
+
+
+def step_summary(result):
+    if result["status"] == "skipped":
+        return "skipped (%s)" % result["error"]
+    parts = []
+    plan = result.get("plan") or {}
+    if "execution_ms" in plan:
+        parts.append("execution %s" % format_ms(plan["execution_ms"]))
+        if "planning_ms" in plan:
+            parts.append("planning %s" % format_ms(plan["planning_ms"]))
+    elif result.get("duration_ms") is not None:
+        parts.append(format_ms(result["duration_ms"]) + (" median" if result["options"]["repeat"] > 1 else ""))
+    if result["options"]["repeat"] > 1 and result.get("min_ms") is not None:
+        parts.append("min %s, max %s" % (format_ms(result["min_ms"]), format_ms(result["max_ms"])))
+    if "shared_hit" in plan or "shared_read" in plan:
+        parts.append("buffers hit %d read %d" % (plan.get("shared_hit", 0), plan.get("shared_read", 0)))
+    if result.get("rows") is not None:
+        parts.append("%d row%s" % (result["rows"], "" if result["rows"] == 1 else "s"))
+    if result.get("tags"):
+        parts.append(", ".join(result["tags"]))
+    if result["status"] == "error":
+        return result["error"] or "error"
+    return ", ".join(parts)
+
+
+def write_report(folder, investigation, run, database, results, sql_by_step, stored_by_step, plans_by_step):
+    out = io.StringIO()
+    w = out.write
+    w("# %s\n\n" % investigation.title)
+    for line in investigation.description:
+        w(line + "\n")
+    if investigation.description:
+        w("\n")
+    counts = {status: sum(1 for result in results if result["status"] == status) for status in ("ok", "error", "skipped")}
+    rows = [("Run", "%s → %s (%s)" % (run["started"], run["finished"][11:], format_ms(run["duration_ms"]))),
+            ("Steps", "%d ok, %d failed, %d skipped" % (counts["ok"], counts["error"], counts["skipped"])),
+            ("Environment", run["environment"] or "default"),
+            ("File", "%s (sha256 %s…)" % (run["file"], run["file_sha256"][:12])),
+            ("Parameters", ", ".join("%s = %s" % item for item in run["params"].items()) or "-"),
+            ("Writes", "allowed" if run["allow_writes"] else "not allowed (read-only)"),
+            ("debee", run["debee_version"] or "-"), ("Git", run["git_commit"] or "-"),
+            ("Client", "%s (%s)" % (run["client_host"], run["client_user"]))]
+    if database.get("error"):
+        rows.append(("Database", "cannot connect: " + database["error"]))
+    else:
+        server = "%s:%s" % (database.get("server_address"), database.get("server_port")) \
+            if database.get("server_address") else "a local socket"
+        rows += [("Database", "%s via %s (server %s) as %s" % (database.get("database"), run["connection"], server,
+                                                               database.get("user"))),
+                 ("PostgreSQL", database.get("server_version", "-")),
+                 ("Database size", format_bytes(database.get("database_size_bytes"))),
+                 ("Server started", database.get("server_started") or "-"),
+                 ("Statistics reset", database.get("stats_reset") or "-")]
+        last = database.get("last_version")
+        if last:
+            rows.append(("Last version", "%s%s %s (%s)" % (
+                last.get("version"), "" if last.get("component") == "main" else ":" + str(last.get("component")),
+                last.get("title") or "", "finished" if last.get("finished") else "NOT FINISHED")))
+    w("| | |\n|---|---|\n")
+    for label, value in rows:
+        w("| %s | %s |\n" % (label, markdown_cell(str(value), 500)))
+    w("\n## Steps\n\n| # | Step | Status | Result |\n|---|---|---|---|\n")
+    for result in results:
+        w("| %d | [%s](#%d-%s) | %s | %s |\n" % (result["number"], result["name"], result["number"],
+                                                 result["name"].lower().replace(".", ""), result["status"],
+                                                 markdown_cell(step_summary(result))))
+    for result in results:
+        w("\n## %d. %s\n\n" % (result["number"], result["name"]))
+        options = [name for name in ("metric", "writes") if result["options"][name]]
+        if result["options"]["explain"]:
+            options.insert(0, "explain" if result["options"]["explain"] == "analyze" else "explain=plan")
+        if result["options"]["repeat"] > 1:
+            options.append("repeat=%d" % result["options"]["repeat"])
+        w("**%s** — %s%s\n\n" % (result["status"], step_summary(result),
+                                 " · " + ", ".join(options) if options else ""))
+        w("```sql\n%s\n```\n\n" % sql_by_step[result["number"]])
+        if result.get("runs_ms") and len(result["runs_ms"]) > 1:
+            w("Runs: %s\n\n" % ", ".join(format_ms(value) for value in result["runs_ms"]))
+        if result.get("plan_runs_ms") and len(result["plan_runs_ms"]) > 1:
+            w("Execution per run: %s\n\n" % ", ".join(format_ms(value) for value in result["plan_runs_ms"]))
+        if result["error"] and result["status"] == "error":
+            w("**Error:** `%s`\n\n" % result["error"].replace("`", "'"))
+        other = [message for message in result["messages"] if message != result["error"]]
+        if other:
+            w("Messages:\n\n```\n%s\n```\n\n" % "\n".join(other))
+        plan = plans_by_step.get(result["number"])
+        if plan:
+            w("```\n%s\n```\n\n" % "\n".join(plan))
+        for item in stored_by_step.get(result["number"], []):
+            if not item["columns"]:
+                continue
+            note = []
+            if item["total"] > len(item["rows"]):
+                note.append("showing %d of %d rows" % (len(item["rows"]), item["total"]))
+            if item["masked"]:
+                note.append("masked: " + ", ".join(item["masked"]))
+            if note:
+                w("*%s*\n\n" % "; ".join(note))
+            w("| %s |\n|%s\n" % (" | ".join(markdown_cell(column) for column in item["columns"]),
+                                 "---|" * len(item["columns"])))
+            for row in item["rows"]:
+                w("| %s |\n" % " | ".join(markdown_cell(value) for value in row))
+            if not item["rows"]:
+                w("| %s |\n" % " | ".join("" for _ in item["columns"]))
+                w("\n*(no rows)*\n")
+            w("\n")
+    settings = database.get("settings") or {}
+    if settings:
+        w("## Server settings\n\n| Setting | Value |\n|---|---|\n")
+        for name, value in settings.items():
+            w("| %s | %s |\n" % (name, markdown_cell(str(value))))
+        w("\n")
+    if database.get("extensions"):
+        w("Extensions: %s\n" % ", ".join("%s %s" % item for item in database["extensions"].items()))
+    (folder / "report.md").write_text(out.getvalue(), encoding="utf-8", newline="\n")
+
+
+def write_files(folder, result, stored, plan):
+    prefix = "%02d_%s" % (result["number"], result["name"])
+    with_columns = [item for item in stored if item["columns"]]
+    for index, item in enumerate(with_columns, 1):
+        name = prefix + (".csv" if len(with_columns) == 1 else "_%d.csv" % index)
+        with open(str(folder / name), "w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(item["columns"])
+            writer.writerows([["" if value is None else value for value in row] for row in item["rows"]])
+        result["files"].append(name)
+    if plan:
+        name = prefix + ".plan.txt"
+        (folder / name).write_text("\n".join(plan) + "\n", encoding="utf-8", newline="\n")
+        result["files"].append(name)
+
+
+def zip_folder(folder):
+    archive = folder.parent / (folder.name + ".zip")
+    with zipfile.ZipFile(str(archive), "w", zipfile.ZIP_DEFLATED) as stream:
+        for path in sorted(folder.iterdir()):
+            stream.write(str(path), folder.name + "/" + path.name)
+    return archive
+
+
+def investigate(path, investigation, arguments, overrides, variables, console):
+    environment = arguments.environment
+    params = dict(investigation.params)
+    for name, value in overrides.items():
+        if name in params:
+            params[name] = value
+    started = datetime.datetime.now()
+    runs_dir = Path(os.environ.get("DBINVESTIGATIONRUNSDIRECTORY") or "investigations/runs")
+    run_id = started.strftime("%Y-%m-%d_%H%M%S") + "_" + (environment or "default")
+    folder = runs_dir / path.stem / run_id
+    suffix = 1
+    while folder.exists():
+        suffix += 1
+        folder = runs_dir / path.stem / ("%s-%d" % (run_id, suffix))
+    folder.mkdir(parents=True)
+    print("investigate: %s (%s), %d step%s -> %s" % (investigation.title, path.as_posix(), len(investigation.steps),
+                                                      "" if len(investigation.steps) == 1 else "s", folder.as_posix()))
+    database, error = psql_json(CONTEXT_SQL)
+    if error:
+        database = {"error": error}
+        print(console.paint("error", "  cannot connect: " + error))
+    elif database.get("version_table"):
+        last, _ = psql_json(VERSION_SQL)
+        database["last_version"] = last
+    server_version_num = database.get("server_version_num") or 0
+    results, sql_by_step, stored_by_step, plans_by_step = [], {}, {}, {}
+    width = max(len(step.name) for step in investigation.steps) + 3
+    for step in investigation.steps:
+        sql_by_step[step.number] = "\n".join(text for _, text in step.lines).strip("\n")
+        if database.get("error"):
+            result = {"number": step.number, "name": step.name, "line": step.line, "status": "error",
+                      "error": "no connection", "messages": [], "files": [], "metrics": {}, "tags": [],
+                      "options": {"explain": step.explain, "repeat": step.repeat, "metric": step.metric,
+                                  "writes": step.writes, "timeout": step.timeout or investigation.timeout,
+                                  "rows": investigation.rows if step.rows is None else step.rows}}
+            results.append(result)
+            continue
+        result, stored, plan = run_step(investigation, step, params, variables, server_version_num,
+                                        arguments.allow_writes)
+        write_files(folder, result, stored, plan)
+        stored_by_step[step.number], plans_by_step[step.number] = stored, plan
+        results.append(result)
+        status = {"ok": "ok     ", "error": "ERROR  ", "skipped": "skipped"}[result["status"]]
+        detail = result["error"] if result["status"] == "skipped" else step_summary(result)
+        print("  %d/%d %s %s %s" % (step.number, len(investigation.steps), (step.name + " ").ljust(width, "."),
+                                    console.paint(result["status"], status), detail))
+    finished = datetime.datetime.now()
+    run = {"id": folder.name, "started": started.isoformat(sep=" ", timespec="seconds"),
+           "finished": finished.isoformat(sep=" ", timespec="seconds"),
+           "connection": "%s:%s" % (os.environ.get("PGHOST") or "localhost", os.environ.get("PGPORT") or "5432"),
+           "duration_ms": round((finished - started).total_seconds() * 1000, 1),
+           "status": "failed" if any(result["status"] == "error" for result in results) else "ok",
+           "environment": environment, "file": path.as_posix(),
+           "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "params": params,
+           "allow_writes": arguments.allow_writes, "debee_version": arguments.debee_version,
+           "git_commit": git_commit(path.parent if str(path.parent) else Path(".")),
+           "client_host": socket.gethostname(), "client_user": os.environ.get("USERNAME") or os.environ.get("USER") or ""}
+    metrics = {}
+    for result in results:
+        metrics.update(step_metrics(result))
+    document = {"format": FORMAT_VERSION,
+                "investigation": {"name": path.stem, "title": investigation.title,
+                                  "description": "\n".join(investigation.description)},
+                "run": run, "database": database, "steps": results, "metrics": metrics}
+    (folder / "run.json").write_text(json.dumps(document, indent=2, ensure_ascii=False, default=str) + "\n",
+                                     encoding="utf-8", newline="\n")
+    write_report(folder, investigation, run, database, results, sql_by_step, stored_by_step, plans_by_step)
+    archive = zip_folder(folder)
+    failed = sum(1 for result in results if result["status"] == "error")
+    skipped = sum(1 for result in results if result["status"] == "skipped")
+    print("Summary: %d ok, %d failed, %d skipped" % (len(results) - failed - skipped, failed, skipped))
+    print("Report: %s" % (folder / "report.md").as_posix())
+    print("Zip:    %s" % archive.as_posix())
+    return failed == 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="investigate")
+    parser.add_argument("--file", action="append", default=[])
+    parser.add_argument("--param", action="append", default=[])
+    parser.add_argument("-v", dest="variables", action="append", default=[])
+    parser.add_argument("--allow-writes", action="store_true")
+    parser.add_argument("--environment", default="")
+    parser.add_argument("--debee-version", default="")
+    parser.add_argument("--no-color", action="store_true")
+    arguments = parser.parse_args(argv)
+    console = Console(sys.stdout.isatty() and not arguments.no_color and not os.environ.get("NO_COLOR"))
+    files = [item.strip() for value in (arguments.file or [os.environ.get("DBINVESTIGATIONS", "")])
+             for item in value.split(";") if item.strip()]
+    if not files:
+        print("Error: investigate needs a file: --investigation file.sql (-Investigation) or DBINVESTIGATIONS")
+        return 2
+    overrides = {}
+    for item in arguments.param:
+        name, separator, value = item.partition("=")
+        if not separator or not PARAM_NAME.match(name.strip()):
+            print("Error: --param %r: NAME=VALUE" % item)
+            return 2
+        overrides[name.strip()] = value
+    variables = []
+    for item in arguments.variables:
+        name, _, value = item.partition("=")
+        variables.append((name, value))
+    investigations = []
+    for file in files:
+        path = Path(file)
+        try:
+            investigations.append((path, parse_investigation(path)))
+        except InvestigationError as error:
+            print("Error: %s" % error)
+            return 2
+    declared = {name for _, investigation in investigations for name in investigation.params}
+    for name in overrides:
+        if name not in declared:
+            print("Warning: --param %s: no file declares it (-- debee:param %s = ...), ignored" % (name, name))
+    ok = True
+    for path, investigation in investigations:
+        ok = investigate(path, investigation, arguments, overrides, variables, console) and ok
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
@@ -1425,6 +2207,26 @@ class DebeeOrchestrator:
         if os.environ.get("NO_COLOR"):
             arguments.append("--no-color")
         return namespace["main"](arguments) == 0
+
+    def investigate(self) -> bool:
+        """investigate: DEBEE_INVESTIGATE_PY in this process (--investigation files, else DBINVESTIGATIONS)"""
+        namespace = {"__name__": "debee_investigate"}
+        exec(compile(DEBEE_INVESTIGATE_PY, "debee-investigate", "exec"), namespace)
+        arguments = ["--file=" + item for item in self.investigations]
+        arguments += ["--param=" + item for item in self.investigation_params]
+        if self.allow_writes:
+            arguments.append("--allow-writes")
+        if self.environment:
+            arguments.append("--environment=" + self.environment)
+        arguments.append("--debee-version=" + __version__)
+        for index in range(0, len(self.psql_variables), 2):
+            arguments.append("-v" + self.psql_variables[index + 1])
+        if os.environ.get("NO_COLOR"):
+            arguments.append("--no-color")
+        sys.stdout.flush()
+        exit_code = namespace["main"](arguments)
+        sys.stdout.flush()
+        return exit_code == 0
 
     def update_debee(self) -> bool:
         """updateDebee: install a release in the current folder"""
@@ -2439,7 +3241,8 @@ class DebeeOrchestrator:
         prod_flag = self.env_vars.get("DBPRODENVIRONMENT", "").strip().lower()
         if prod_flag not in ("true", "1"):
             return True
-        if all(operation == Operation.CHECK_PROJECT for operation in operations):
+        if all(operation == Operation.CHECK_PROJECT or (operation == Operation.INVESTIGATE and not self.allow_writes)
+               for operation in operations):
             return True  # read-only
         if self.assume_yes:
             return True
@@ -2533,6 +3336,10 @@ class DebeeOrchestrator:
             self.print_info("Performing check project operation...")
             return self.check_project()
 
+        elif operation == Operation.INVESTIGATE:
+            self.print_info("Performing investigate operation...")
+            return self.investigate()
+
         elif operation == Operation.FULL_SERVICE:
             self.print_info("Performing full service operation...")
             operations = [
@@ -2558,12 +3365,18 @@ class DebeeOrchestrator:
             to_version: Optional[str] = None,
             force: bool = False,
             show_env: Optional[str] = None,
-            online: bool = False) -> bool:
+            online: bool = False,
+            investigations: Optional[List[str]] = None,
+            investigation_params: Optional[List[str]] = None,
+            allow_writes: bool = False) -> bool:
         """Run orchestration with specified operations (None: DBOPERATIONS from the env file, else fullService)"""
         self.to_version = to_version
         self.force = force
         self.show_env = show_env  # "print" / "export": show the loaded settings and stop
         self.online = online
+        self.investigations = investigations or []
+        self.investigation_params = investigation_params or []
+        self.allow_writes = allow_writes
         self.update_start_number = start_number
         self.update_end_number = end_number
         self.sql_file = sql_file
@@ -2597,6 +3410,11 @@ class DebeeOrchestrator:
                     self.print_warning(f"{flag} only applies to updateDebee, ignored")
         if online and Operation.CHECK_PROJECT not in operations:
             self.print_warning("--online only applies to checkProject, ignored")
+        if Operation.INVESTIGATE not in operations:
+            for flag, value in (("--investigation", self.investigations), ("--param", self.investigation_params),
+                                ("--allow-writes", allow_writes)):
+                if value:
+                    self.print_warning(f"{flag} only applies to investigate, ignored")
 
         # Resolve migration range: CLI args win; otherwise fall back to env vars loaded above.
         if self.update_start_number == -1 and self.env_vars.get("DBUPDATESTARTNUMBER"):
@@ -2713,6 +3531,31 @@ OPERATIONS  (comma-separated; default: DBOPERATIONS from the env file, else full
                        db-objects.*; tests.json groups, setup files, statements that fight transaction
                        isolation. --online also connects to the selected environment (version, applied
                        versions). ERROR / WARNING / NOTE lines; exit 1 on an error.
+  investigate          Run investigation files (--investigation f.sql[;g.sql], else DBINVESTIGATIONS):
+                       every step in its own read-only transaction with statement / lock timeouts; a
+                       failing step doesn't stop the others. Results in DBINVESTIGATIONRUNSDIRECTORY
+                       (default investigations/runs)/<file>/<date_time>_<env>/: report.md (all of it,
+                       readable), run.json (server, settings, versions, timings, plan metrics), CSV
+                       per result, plans; and a .zip of the folder. Steps marked writes run only
+                       with --allow-writes (then production asks). Exit 1 when a step failed.
+
+INVESTIGATION FILES
+
+  -- debee:investigation Slow document search      title (default: the file name)
+  -- debee:description Why the search is slow      (repeatable)
+  -- debee:param user_id = 1234                    psql variable :user_id; --param user_id=5 overrides
+  -- debee:timeout 5min                            statement_timeout per step (default 5min; 0 = none)
+  -- debee:lock-timeout 5s                         lock_timeout per step (default 5s)
+  -- debee:rows 200                                rows kept per result (default 200)
+  -- debee:mask email, full_name                   columns stored as #hash (same value, same hash)
+  SQL before the first step runs at the start of every step (set search_path = app;).
+  -- debee:step NAME [options]                     starts a step; its SQL follows. Options:
+       explain        EXPLAIN (ANALYZE, BUFFERS, SETTINGS) of the statement: plan, times, buffers
+       explain=plan   EXPLAIN without ANALYZE (the query does not run)
+       repeat=N       run N times: median, min, max
+       metric         numeric columns of the first row become metrics (run.json)
+       writes         runs committed outside a transaction (VACUUM, deletes); only with --allow-writes
+       timeout=  rows=  mask=                     per-step overrides
 
 MIGRATION FILE NAMING
 
@@ -2739,6 +3582,9 @@ OPTIONS  (PowerShell / Bash + Python)
   -ToVersion         / --to-version           Release for updateDebee (default: the latest)
   -Force             / --force                updateDebee: overwrite files changed locally
   -Online            / --online               checkProject: also connect read-only to the selected environment
+  -Investigation     / --investigation        investigate: investigation file(s), ; separated (default DBINVESTIGATIONS)
+  -Param             / --param NAME=VALUE     investigate: override a -- debee:param (repeatable)
+  -AllowWrites       / --allow-writes         investigate: also run the steps marked writes
   -Version, -V       / -V, --version          Print version and exit
   -Help, -h          / -h, --help             Show short help
   -Llm               / --llm                  Print this reference document
@@ -2789,6 +3635,9 @@ ENVIRONMENT VARIABLES
     DBPRODENVIRONMENT     true -> require typed 'yes' confirmation before running (bypass with -Yes/-y)
   Tests:
     DBTESTSDIR            Folder with the runTests tests (default tests)
+  Investigations:
+    DBINVESTIGATIONS      Semicolon-separated investigation files for investigate without --investigation
+    DBINVESTIGATIONRUNSDIRECTORY  Where the runs go (default investigations/runs)
   Env files:
     DEBEEBASEENV          Env file this one builds on (loaded first; see ENVIRONMENT FILES)
   Self-update (updateDebee):
@@ -2801,7 +3650,7 @@ ENVIRONMENT VARIABLES
 
 PSQL VARIABLES
 
-  Every SQL file debee runs (recreate, migrations, pre/post-update, execSql, tests) gets the psql
+  Every SQL file debee runs (recreate, migrations, pre/post-update, execSql, tests, investigations) gets the psql
   variables DBDESTDB, DBENVIRONMENT (the -e name, empty without one) and the settings named in
   DBPSQLVARS, so one script serves every environment:
     create database :"DBDESTDB";   grant usage on schema app to :"DBAPPROLE";
@@ -2820,6 +3669,7 @@ EXAMPLES
   .\debee.ps1 -Operations execSql -Sql "SELECT version();" -Silent
   ./debee.sh      -o execSql --sql-file script.sql
   python debee.py -o runTests --test-filter connection
+  ./debee.sh      -e prod -o investigate --investigation investigations/slow-search.sql --param user_id=5
   .\debee.ps1 -Operations updateDebee
 """
 
@@ -2851,6 +3701,7 @@ Examples:
     %(prog)s -o runTests
     %(prog)s -o runTests --test-filter connection
     %(prog)s -o updateDebee
+    %(prog)s -e prod -o investigate --investigation investigations/slow.sql --param user_id=5
 
 Environment files:
     debee.ENV.env              Environment-specific configuration
@@ -2866,7 +3717,7 @@ Environment files:
                         help='Comma-separated operations to perform '
                              '(recreateDatabase, restoreDatabase, updateDatabase, '
                              'preUpdateScripts, postUpdateScripts, prepareVersionTable, '
-                             'execSql, runTests, fullService, updateDebee, checkProject); '
+                             'execSql, runTests, fullService, updateDebee, checkProject, investigate); '
                              'default: DBOPERATIONS from the env file, else fullService')
     parser.add_argument('-s', '--start-number',
                         type=int,
@@ -2894,6 +3745,15 @@ Environment files:
     parser.add_argument('--online',
                         action='store_true',
                         help='checkProject: also connect read-only to the selected environment')
+    parser.add_argument('--investigation',
+                        action='append', default=[],
+                        help='investigate: investigation file(s), ; separated (default: DBINVESTIGATIONS)')
+    parser.add_argument('--param',
+                        action='append', default=[], metavar='NAME=VALUE',
+                        help='investigate: override a -- debee:param of the investigation (repeatable)')
+    parser.add_argument('--allow-writes',
+                        action='store_true',
+                        help='investigate: also run the steps marked writes (committed)')
     parser.add_argument('--print-env',
                         action='store_true',
                         help='Print the settings the env files give (with the file each came from, '
@@ -2939,7 +3799,7 @@ Environment files:
         print(f"Error: {e}", file=sys.stderr)
         print("Valid operations: recreateDatabase, restoreDatabase, updateDatabase, "
               "preUpdateScripts, postUpdateScripts, prepareVersionTable, execSql, runTests, fullService, "
-              "updateDebee, checkProject")
+              "updateDebee, checkProject, investigate")
         return 1
 
     # Create orchestrator and run
@@ -2952,7 +3812,10 @@ Environment files:
                         test_filter=args.test_filter,
                         test_verbose=args.test_verbose,
                         to_version=args.to_version, force=args.force, show_env=show_env,
-                        online=args.online):
+                        online=args.online,
+                        investigations=[item.strip() for value in args.investigation for item in value.split(";")
+                                        if item.strip()],
+                        investigation_params=args.param, allow_writes=args.allow_writes):
         return 0
     else:
         return 1

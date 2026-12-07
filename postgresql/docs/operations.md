@@ -17,6 +17,7 @@ Debee provides composable operations that can be run individually or combined. E
 | `fullService` | Runs all operations in sequence: recreate → restore → pre-update → update → post-update |
 | `updateDebee` | Updates debee itself in the project folder from its releases (see [Updating](updating.md)) |
 | `checkProject` | Read-only checks of env files, migrations, object history and tests; `--online` also the database ([below](#checkproject)) |
+| `investigate` | Runs investigation files: every step read-only with timeouts, results, plans and the server's state in one folder + zip ([Investigations](investigations.md)) |
 
 ## Running Operations
 

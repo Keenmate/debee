@@ -1,0 +1,67 @@
+INVESTIGATIONS
+==============
+
+Purpose: run a series of diagnostic queries against an environment (often production) in ONE run and get
+every result back at once, instead of a query-by-query round trip. When you (an AI assistant) need to find
+out why something is slow or broken on an environment you cannot reach, WRITE AN INVESTIGATION FILE with
+all the steps you need, have the user run it, and ask for the zip / report.md.
+
+RUNNING
+-------
+  ./debee.sh -e prod -o investigate --investigation investigations/slow.sql --param user_id=5
+  .\debee.ps1 -Environment prod -Operations investigate -Investigation investigations\slow.sql -Param user_id=5
+  python debee.py -o investigate              # files in DBINVESTIGATIONS (; separated)
+  --allow-writes / -AllowWrites               # also run steps marked writes (production then asks)
+
+FILE FORMAT
+-----------
+-- debee:investigation Slow document search     title (default: file name)
+-- debee:description Why search is slow         repeatable
+-- debee:param user_id = 1234                   psql variable :user_id / :'user_id'; --param overrides
+-- debee:timeout 5min                           statement_timeout per step (default 5min, 0 = none)
+-- debee:lock-timeout 5s                        lock_timeout per step (default 5s)
+-- debee:rows 200                               rows stored per result (default 200; total always counted)
+-- debee:mask email, full_name                  columns stored as #hash (same value -> same hash)
+set search_path = app;                          SQL before the first step runs at the start of every step
+
+-- debee:step NAME [options]                    the SQL up to the next step belongs to it
+   explain        EXPLAIN (ANALYZE, BUFFERS, SETTINGS); one statement; plan + times + buffers
+   explain=plan   EXPLAIN without ANALYZE (query not executed)
+   repeat=N       run N times in one session: median / min / max
+   metric         numeric columns of the first row -> run.json metrics (<step>.<column>)
+   writes         committed, outside a transaction (VACUUM ANALYZE, delete temp data); only with --allow-writes
+   timeout=30s rows=N mask=a,b                  per-step overrides
+Unknown directives / options, duplicate names, a step without SQL: the file is rejected, nothing runs.
+
+EXECUTION
+---------
+Each step: own psql session, -v ON_ERROR_STOP=1, statement_timeout + lock_timeout,
+default_transaction_read_only = on, BEGIN READ ONLY ... ROLLBACK (not for writes steps).
+A failing step is recorded (error with the investigation file's line) and the next step runs.
+application_name = 'debee investigate'. psql variables DBDESTDB, DBENVIRONMENT, DBPSQLVARS are passed.
+No production prompt unless --allow-writes. Exit 1 when a step failed. Runs with Python in all three scripts.
+
+RESULTS
+-------
+DBINVESTIGATIONRUNSDIRECTORY (default investigations/runs)/<file stem>/<YYYY-MM-DD_HHMMSS>_<env>/
+  report.md       run, database (version, size, last __version), step table, per step SQL / status /
+                  times / error / notices / plan / result table, server settings, extensions
+  run.json        format 1: investigation, run (started, finished, environment, connection, params,
+                  allow_writes, debee_version, git_commit, file_sha256, client_host), database
+                  (server_version(_num), database_size_bytes, settings, extensions, last_version),
+                  steps[] (status ok|error|skipped, error, messages, duration_ms, runs_ms, min_ms, max_ms,
+                  rows, result_sets, plan{planning_ms, execution_ms, shared_hit, shared_read, ...}, tags,
+                  metrics, files), metrics{"step.key": number}
+  NN_step.csv     one per result set (NN_step_1.csv ... when several); NULL = empty
+  NN_step.plan.txt
+and <run>.zip next to the folder. Keep investigations/runs/ in .gitignore (checkProject warns).
+
+WRITING GOOD INVESTIGATIONS
+---------------------------
+- Start with context: table sizes / dead tuples / last (auto)analyze (pg_stat_user_tables), index usage,
+  locks or long transactions (pg_stat_activity) when relevant.
+- explain the slow statement; repeat=3..5 when timing matters (first run is the cold cache).
+- Ask everything in one file: alternatives (a plan with set enable_* = off in the preamble or a variant
+  query) as separate steps, so one run answers the follow-up questions too.
+- mask personal columns; keep rows small.
+- A metric step (row counts) next to timing steps lets runs over time be compared.

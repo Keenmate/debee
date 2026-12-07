@@ -20,6 +20,7 @@ See the [PostgreSQL README](postgresql/README.md) for features, quick start, and
 | [Version Table](postgresql/docs/version-table.md) | Database object tracking, output formats, HTML dashboard |
 | [Cross-Platform](postgresql/docs/cross-platform.md) | CLI reference for ps1/sh/py, platform guidance |
 | [Updating](postgresql/docs/updating.md) | `updateDebee`, release layout, `DEBEESCRIPTS` / `DEBEEFEATURES`, update check |
+| [Investigations](postgresql/docs/investigations.md) | `investigate`: diagnostic queries in one run, results + report to hand over |
 | [Changelog](postgresql/CHANGELOG.md) | Version history and migration notes |
 
 #### Quick Usage
@@ -65,7 +66,8 @@ debee/
         ├── testing.md                    # Test framework
         ├── version-table.md              # Object tracking & formats
         ├── cross-platform.md             # CLI reference & platform guide
-        └── updating.md                   # updateDebee and releases
+        ├── updating.md                   # updateDebee and releases
+        └── investigations.md             # investigate: diagnostic runs
 ```
 
 ## Future Database Support

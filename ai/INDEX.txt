@@ -12,6 +12,7 @@ testing.txt              - Test runner, flat files, suites, isolation, defaults,
 version-table.txt        - prepareVersionTable, output formats, extract-db-objects.py, HTML dashboard
 cross-platform.txt       - Three implementations, CLI flags for ps1/sh/py, platform compatibility
 updating.txt             - updateDebee, release layout, DEBEESCRIPTS / DEBEEFEATURES, update check
+investigations.txt       - investigate: investigation files, steps, safety, run folder, run.json
 
 KEYWORD INDEX
 =============
@@ -77,6 +78,7 @@ E
 Environment files → configuration.txt
 Environment overrides → configuration.txt
 execSql → operations.txt, cross-platform.txt
+EXPLAIN plans of slow queries → investigations.txt
 extract-db-objects.py → version-table.txt (--list / --show / --diff, --versions, --changes, cache)
 
 F
@@ -94,6 +96,7 @@ Hotfix scripts → operations.txt
 
 I
 -
+investigate, investigation files, --allow-writes, run.json → investigations.txt
 Isolation modes → testing.txt
 
 J
@@ -134,6 +137,7 @@ PGHOST → configuration.txt
 PGPASSWORD → configuration.txt
 PGPORT → configuration.txt
 PGUSER → configuration.txt
+Performance diagnosis (production) → investigations.txt
 Philosophy → overview.txt
 psql variables (:"DBDESTDB" in scripts) → configuration.txt
 postUpdateScripts → operations.txt
