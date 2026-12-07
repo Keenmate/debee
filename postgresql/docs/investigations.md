@@ -120,13 +120,17 @@ What changes in the results:
 | | |
 |---|---|
 | Console | `documents [tenant_id=5]` — the step and the first loop column |
-| Files | `02_documents.5.csv`, `03_search-plan.12.plan.txt`; the loop query's rows in `foreach_tenant.csv` |
+| Files | `02_documents.5.csv`, `03_search-plan.12.plan.txt`; the loop query's rows in `foreach_tenant.csv`. Characters other than letters, digits, `_ . -` become `_`; labels that end up as the same name (`Acme Corp`, `Acme_Corp`, or `ACME` / `Acme` on Windows) get `-2`, `-3` |
 | Report | a section per loop: its rows, then per step a table with one row per loop row (status, time, rows, metrics) to compare them; then the details of every run |
-| `run.json` | `loops` (rows, labels, status); each step run has `label` and `iteration` (the row) |
+| `run.json` | `loops` (`values`, `labels`, status); each step run has `label`, `label_column` and `loop_row` (the row's values) |
 | Metrics | labelled: `documents.documents{tenant_id=5}`, `search-plan.execution_ms{tenant_id=12}` |
 
 Masked columns (`-- debee:mask`) are masked in the loop's rows, labels and file names; the step's SQL gets
-the real value (it needs it), and a step result column of that name is masked again.
+the real value (it needs it), and a step result column of that name is masked again. A parameter that
+feeds such a loop (`foreach email in :emails`) is masked in the report and `run.json` as well.
+
+Between `-- debee:end` and the next step only blank lines and comments may stand; SQL there belongs to no
+step and rejects the file.
 
 When something fails inside a loop: a failing step affects only its row; a `required` step that fails
 skips the rest of **its row** and the next row runs. A failing loop query (or one over `max`) skips the
@@ -169,6 +173,12 @@ give per tenant: a plan, timings, an error that hits only one tenant, metrics pe
   ```
 
   and `PGUSER=investigator` in that environment's env file.
+- No step, not even a `writes` one, may start a program on the machine that runs the investigation: `\!`,
+  `\e` / `\edit` / `\ef` / `\ev`, output to a pipe (`\o |cmd`, `\g |cmd`, `\w |cmd`), `\copy … program`
+  and `` `command` `` in a psql command's argument reject the file. Whoever runs an investigation file
+  (often one someone else wrote) runs SQL on the database, nothing on their computer.
+- Values from a loop query or `--param` reach psql as variables, also when they contain line breaks or
+  quotes; a value never becomes a line of the step's script.
 - A production environment (`DBPRODENVIRONMENT=true`) is not asked about for a read-only investigation.
   With `--allow-writes` it asks for the usual confirmation (`-y` skips it).
 
@@ -191,7 +201,8 @@ The run **stops** (the remaining steps are recorded as skipped, with the reason)
 | You press **Ctrl+C** | `interrupted (Ctrl+C)`; the step being run is an error |
 
 In every case the results so far are stored: `report.md`, `run.json` (`run.status` `ok` / `failed` /
-`interrupted`, `run.stopped` with the reason) and the zip.
+`interrupted`, `run.stopped` with the reason) and the zip. A stopped run is `failed` (exit 1) even when
+no step failed — a `required` writes step skipped without `--allow-writes` stops it, and CI should see that.
 
 Other things a step can do, and what you get:
 
@@ -241,8 +252,11 @@ the end the server settings that matter for performance (`shared_buffers`, `work
 **`run.json`**: the same as data — `run` (with `status` and `stopped`), `database`, `steps` (status,
 error, `sqlstate`, `exit_code`, `error_line`, `failed_run`, messages and `messages_dropped`, `output`,
 `duration_ms`, `runs_ms`, `min_ms` / `max_ms`, `rows`, `plan` with `planning_ms`, `execution_ms`,
-`shared_hit`, `shared_read` …, `tags` such as `DELETE 3`) and `metrics`, one flat object of every number
-of the run (`search-plan.execution_ms`, `documents.active`, …) for comparing runs over time.
+`shared_hit`, `shared_read` …, `tags` such as `DELETE 3`, `error_in_preamble`; in a loop `label`,
+`label_column` and `loop_row`), `loops` (status, error, `source` `query` / `list` / `param` and `param`,
+`columns`, `values`, `labels`, `files`) and `metrics`, one flat object of every number of the run
+(`search-plan.execution_ms`, `documents.active`, …) for comparing runs over time. Parameters whose name
+is a masked column (and the list of a loop over a masked column) are masked in `run.params` too.
 
 **`NN_name.out.txt`**: text a step printed outside a result (`\echo`, `copy … to stdout`).
 
@@ -263,10 +277,13 @@ Report: investigations/runs/slow-search/2026-12-06_143012_prod/report.md
 Zip:    investigations/runs/slow-search/2026-12-06_143012_prod.zip
 ```
 
-The exit code is 1 when a step failed or the database couldn't be reached (the results are stored
-anyway) and when a file has a mistake (an unknown option, a step without SQL, an unterminated quote, a
-step that leaves the read-only transaction — then nothing runs); 130 after Ctrl+C (the results so far
-are stored).
+The exit code is 1 when a step or a loop failed, the run stopped (also when only a `required` step was
+skipped) or the database couldn't be reached (the results are stored anyway), and when a file has a
+mistake (an unknown option, a mistyped `-- debee: step` / `-- debee:Step`, a step without SQL, an
+unterminated quote, a file that isn't UTF-8, a step that leaves the read-only transaction or starts a
+program — then nothing runs); 130 after Ctrl+C (the results so far are stored). When the connection works
+but the database's details for the report can't be read (a role without the rights), the steps still
+run and the report says *context not read*.
 
 ## Settings
 

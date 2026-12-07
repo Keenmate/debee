@@ -5,6 +5,28 @@ All notable changes to the PostgreSQL database migration tools will be documente
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0-rc4] - 2026-12-07
+
+### Changed
+- **investigate rejects psql commands that start a program**, in every step (also `writes`): `\!`, `\e` / `\edit` / `\ef` / `\ev`, output to a pipe (`\o |cmd`, `\g |cmd`, `\w |cmd`), `\copy … program` and `` `command` `` in a meta-command's argument ("\! runs a shell command; an investigation doesn't run programs"). Whoever runs an investigation file runs SQL on the database, nothing on their machine; `\! psql -c "delete …"` also got around the read-only guard.
+- **A stopped run is `failed` (exit 1) even when no step failed.** A `required` writes step skipped without `--allow-writes` stopped the run and the rest was skipped, but the run was `ok` with exit 0.
+- **Parameters are masked like the columns they name**: a `-- debee:param` whose name is a masked column, and the `:param` list of a loop over a masked column (`foreach email in :emails`), are hashes in `run.params` and the report; the addresses were there in clear while the loop's labels were masked.
+- A line that looks like a directive but isn't one (`-- debee: step b`, `-- debee:Step b`) rejects the file; it was a comment and the step's SQL silently joined the step above.
+- Only blank lines and comments may stand between `-- debee:end` and the next step (a `/* … */` comment there was rejected as SQL); they no longer join the loop's last step.
+- When the connection works but the database's details for the report can't be read (a role without the rights), the steps run and the report says *context not read*; the whole run was skipped as "no connection".
+- `run.json` (before 1.8.0 makes it a contract): `loops[].rows` → **`values`** (`rows` is a count everywhere else), a loop step run's `iteration` → **`loop_row`**, `loops[].source` is `query` / `list` / `param` with the name in `loops[].param` (was `:name`).
+
+### Fixed
+- **investigate: a loop value or `--param` with a line break broke the step's psql file** — the text after the break ran as SQL or a psql command. Values are passed with `\n` / `\r` escapes now.
+- **On Windows every line break inside a value came back as `\r\n`** (psql writes its output in text mode): multi-line values in the CSVs and the loop variables gained a `\r`. The translation is undone exactly.
+- A file that isn't UTF-8 (saved as Windows-1250) ended investigate with a Python traceback; it is rejected with its line ("not UTF-8; save the file as UTF-8").
+- Loop labels that give the same file name (`Acme Corp` / `Acme_Corp`, or `ACME` / `Acme` on Windows) overwrote each other's files; the second gets `-2`. Two unnamed loops no longer share `foreach.csv`.
+- Ctrl+C while debee checked the connection after a failed step (up to `PGCONNECT_TIMEOUT`), or while it read the database's details at the start, ended with a traceback and no results; it is an interrupted run like elsewhere.
+- A one-word `\echo` (`DONE`) was taken for a command tag; only psql's tags (`SELECT 3`, `VACUUM`, …) are.
+
+### Internal
+- `DEBEE_INVESTIGATE_PY` restructured after a review: a `Run` class instead of one 215-line function with nested closures; running a step split into `execute_step` (psql) and `step_result` (parsing); `Part` as the common base of the preamble, loop query and step; `LoopError` for loop failures; helpers for masking rows, plurals, anchors and buffers instead of copies. Scenario `investigate`: shell command, mistyped directive, non-UTF-8 file, and an edge run (line break in a loop value, colliding file labels, masked parameters, a skipped required step).
+
 ## [1.8.0-rc3] - 2026-12-07
 
 ### Added

@@ -37,17 +37,21 @@ set search_path = app;                          SQL before the first step runs a
 <steps>                                         each row runs the steps (row by row), columns as psql variables
 -- debee:end                                    (:tenant_id, :'code'; NULL -> ''). Or: foreach col in 1, 5, 12 /
                                                 foreach col in :param. max default 100 (more = loop error).
-                                                One level. Files 02_step.<first column value>.csv, loop rows in
-                                                foreach_<name>.csv, metrics step.key{col=value}, run.json loops[]
-                                                + label / iteration per step run; report: comparison table per
-                                                loop step. Failing loop query: its steps skipped, run continues.
+                                                One level. Files 02_step.<first column value>.csv (same file
+                                                name for two labels -> -2, -3), loop rows in foreach_<name>.csv,
+                                                metrics step.key{col=value}, run.json loops[] + label /
+                                                label_column / loop_row per step run; report: comparison table
+                                                per loop step. Failing loop query: its steps skipped, run goes on.
+                                                Only comments between -- debee:end and the next step.
 Use a loop for per-tenant plans / timings / metrics; for extraction prefer one query with a tenant column.
-Rejected before anything runs (exit 1): unknown directives / options, duplicate names, a step without SQL,
-an unterminated quote / comment / dollar quote, and in steps without writes (and the preamble): commit,
-rollback (not "to savepoint"), end, abort, prepare transaction, set [session|local]
-default_transaction_read_only / transaction_read_only, set session characteristics, set transaction ...
-read write, \c, \connect, \gexec, \i, \ir. Not a sandbox (dblink is not seen): for production use a role
-with pg_read_all_data + pg_monitor.
+Rejected before anything runs (exit 1): unknown directives / options, a mistyped directive (-- debee: step,
+-- debee:Step), a file that isn't UTF-8, duplicate names, a step without SQL, an unterminated quote /
+comment / dollar quote; in every step: \!, \e, output to a pipe (\o |cmd, \g |cmd), \copy ... program,
+`command` in a meta-command; in steps without writes (and the preamble): commit, rollback (not "to
+savepoint"), end, abort, prepare transaction, set [session|local] default_transaction_read_only /
+transaction_read_only, set session characteristics, set transaction ... read write, \c, \connect, \gexec,
+\i, \ir. Not a sandbox (dblink is not seen): for production use a role with pg_read_all_data + pg_monitor.
+Masked columns also mask a param of the same name and the :param list of a loop over that column.
 
 EXECUTION
 ---------
@@ -63,7 +67,8 @@ stdin -> error (no stdin); notices: first 200 kept (messages_dropped); big resul
 kept, the rest counted. psql runs in UTF-8 (PGCLIENTENCODING=UTF8) whatever the database encoding;
 PGCONNECT_TIMEOUT 10 unless set.
 application_name = 'debee investigate'. psql variables DBDESTDB, DBENVIRONMENT, DBPSQLVARS are passed.
-No production prompt unless --allow-writes. Exit 1 when a step failed. Runs with Python in all three scripts.
+No production prompt unless --allow-writes. Exit 1 when a step / loop failed or the run stopped (also a
+skipped required step). Runs with Python in all three scripts.
 
 RESULTS
 -------
@@ -76,7 +81,9 @@ DBINVESTIGATIONRUNSDIRECTORY (default investigations/runs)/<file stem>/<YYYY-MM-
                   last_version), steps[] (status ok|error|skipped, error, sqlstate, exit_code, error_line,
                   failed_run, messages, messages_dropped, output, duration_ms, runs_ms, min_ms, max_ms,
                   rows, result_sets, plan{planning_ms, execution_ms, shared_hit, shared_read, ...}, tags,
-                  metrics, files), metrics{"step.key": number}
+                  metrics, files, error_in_preamble; in a loop label, label_column, loop_row), loops[] (name,
+                  line, max, status, error, source query|list|param, param, sql, columns, values, labels,
+                  files), metrics{"step.key": number}
   NN_step.csv     one per result set (NN_step_1.csv ... when several); NULL = empty
   NN_step.plan.txt
   NN_step.out.txt text outside a result (\echo, copy ... to stdout)
